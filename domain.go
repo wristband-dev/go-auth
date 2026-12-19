@@ -4,8 +4,6 @@ import (
 	"log"
 	"net/http"
 	"strings"
-
-	"github.com/wristband-dev/go-auth/rand"
 )
 
 // Auth related constants
@@ -41,7 +39,8 @@ type AuthConfig struct {
 	// OPTIONAL
 
 	// LoginStateSecret is a secret (32 or more characters in length) used for encryption and decryption
-	// of login state cookies. If not provided, it will default to using the client secret.
+	// of login state cookies. If not provided, it will default to using the client secret, so that every
+	// instance of your application can decrypt login state cookies created by any other instance.
 	// For enhanced security, it is recommended to provide a value that is unique from the client secret.
 	LoginStateSecret string `json:"login_state_secret,omitempty"`
 
@@ -87,10 +86,6 @@ func NewAuthConfig(clientID, clientSecret, wristbandDomain string, opts ...AuthC
 	}
 	for _, opt := range opts {
 		opt.apply(ac)
-	}
-
-	if len(ac.LoginStateSecret) == 0 {
-		ac.LoginStateSecret = string(rand.GenerateRandomKey(32))
 	}
 	return ac
 }
