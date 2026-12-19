@@ -107,7 +107,9 @@ func (auth WristbandAuth) HandleLogin(httpCtx HTTPContext, options *LoginOptions
 		}
 		params := url.Values{}
 		params.Set("client_id", auth.Client.ClientID)
-		if returnURL := options.resolveReturnURL(httpCtx); returnURL != "" {
+		// Wristband rejects a state over 512 characters, so a longer return URL is left out. The length is checked
+		// on the raw value, since Wristband checks the decoded state.
+		if returnURL := options.resolveReturnURL(httpCtx); returnURL != "" && len(returnURL) <= TenantDiscoveryStateMaxLength {
 			params.Set("state", returnURL)
 		}
 		if customURL, err := auth.configResolver.GetCustomApplicationLoginPageURL(); err == nil && customURL != "" {
@@ -172,19 +174,17 @@ func (auth WristbandAuth) startAuthorizeRequest(httpCtx HTTPContext, options *Lo
 	return authReq.AuthorizeURL(httpCtx, baseURL), nil
 }
 
-// ReturnURLMaxLength is the maximum length of the return URL.
-const ReturnURLMaxLength = 450
+// TenantDiscoveryStateMaxLength is the maximum length of the return URL that can be passed to the Application-Level
+// Login (Tenant Discovery) Page in its state query parameter. A longer return URL is left out of that URL. Return URLs
+// stored in the Login State Cookie have no length limit.
+const TenantDiscoveryStateMaxLength = 512
 
 func (options *LoginOptions) resolveReturnURL(req HTTPContext) string {
 	// The return URL from the LoginOptions takes priority over the query param.
-	returnURL := req.Query().Get("return_url")
 	if options != nil && options.returnURL != "" {
-		returnURL = options.returnURL
+		return options.returnURL
 	}
-	if len(returnURL) > ReturnURLMaxLength {
-		return ""
-	}
-	return returnURL
+	return req.Query().Get("return_url")
 }
 
 func (auth WristbandAuth) loginBaseURL(req HTTPContext, options *LoginOptions) (string, error) {
@@ -205,11 +205,12 @@ func (auth WristbandAuth) loginBaseURL(req HTTPContext, options *LoginOptions) (
 		return "", ErrTenantNameNotFound
 	}
 
-	if options.defaultTenantCustomDomain != "" {
-		return options.defaultTenantCustomDomain, nil
+	// Defaults that aren't a valid hostname or DNS label are ignored, like the query parameters above.
+	if defaultTenantCustomDomain := toSafeDomainName(options.defaultTenantCustomDomain); defaultTenantCustomDomain != "" {
+		return defaultTenantCustomDomain, nil
 	}
-	if options.defaultTenantName != "" {
-		return strings.Join([]string{options.defaultTenantName, auth.configResolver.WristbandApplicationVanityDomain}, auth.separator()), nil
+	if defaultTenantName := toSafeTenantName(options.defaultTenantName); defaultTenantName != "" {
+		return strings.Join([]string{defaultTenantName, auth.configResolver.WristbandApplicationVanityDomain}, auth.separator()), nil
 	}
 	return "", ErrTenantNameNotFound
 }
@@ -297,16 +298,20 @@ type CallbackContext struct {
 var ErrorNoLoginState = errors.New("no login state found")
 
 // HandleCallback processes the OAuth callback, exchanges the authorization code for tokens.
+//
+// When the login has to be restarted, it returns a *RedirectError whose URL is the tenant's Login Endpoint and whose
+// Reason says why: the Login State Cookie is missing (RedirectReasonMissingLoginState), can't be decrypted, has
+// expired, or doesn't match the state (RedirectReasonInvalidLoginState), Wristband returned a login_required error
+// (RedirectReasonLoginRequired), or the authorization code is invalid or expired (RedirectReasonInvalidGrant). Only the
+// Login State Cookie for this callback's state is cleared, so logins started in other tabs can still finish.
 func (auth WristbandAuth) HandleCallback(httpCtx HTTPContext) (*CallbackContext, error) {
-	if err := RequestError(httpCtx.Query()); err != nil {
-		return nil, err
+	query := httpCtx.Query()
+	if query == nil || query.Get("state") == "" {
+		return nil, InvalidCallbackQueryParameterError("state")
 	}
 	inputs, err := auth.getCallbackInputs(httpCtx)
 	if err != nil {
 		return nil, err
-	}
-	if inputs.Code == "" {
-		return nil, InvalidParameterError("code")
 	}
 	rootDomain := auth.configResolver.GetParseTenantFromRootDomain()
 	if inputs.TenantName == "" {
@@ -333,14 +338,32 @@ func (auth WristbandAuth) HandleCallback(httpCtx HTTPContext) (*CallbackContext,
 		tenantURL += "?" + queryVals.Encode()
 	}
 
-	// A login state cookie that is missing, can't be decrypted (tampered or encrypted with a different secret),
-	// or is older than its lifetime can't be trusted, so restart the login.
-	loginState, err := GetLoginStateCookie(auth.cookieEncryption, httpCtx)
+	// Make sure the login state cookie for this callback exists, then clear it so it can't be used again.
+	cookieName := findLoginStateCookieName(httpCtx, inputs.State)
+	if cookieName == "" {
+		return nil, newCallbackRedirectError("login state cookie not found", tenantURL, RedirectReasonMissingLoginState)
+	}
+	clearCookie(httpCtx, cookieName, auth.loginStateCookieDomain())
+
+	// A login state cookie that can't be decrypted (tampered or encrypted with a different secret) or is older than
+	// its lifetime can't be trusted, so restart the login.
+	loginState, err := readLoginStateCookie(auth.cookieEncryption, httpCtx, cookieName)
 	if err != nil {
-		return nil, NewRedirectError("failed to retrieve login state", tenantURL)
+		return nil, newCallbackRedirectError("failed to read login state", tenantURL, RedirectReasonInvalidLoginState)
 	}
 	if isLoginStateExpired(loginState, time.Now()) {
-		return nil, NewRedirectError("login state expired", tenantURL)
+		return nil, newCallbackRedirectError("login state expired", tenantURL, RedirectReasonInvalidLoginState)
+	}
+
+	// Errors from Wristband are only trusted once the login state has been verified.
+	if errorCode := query.Get("error"); errorCode != "" || query.Has("error_description") {
+		if strings.EqualFold(errorCode, "login_required") {
+			return nil, newCallbackRedirectError("login required", tenantURL, RedirectReasonLoginRequired)
+		}
+		return nil, NewWristbandError(errorCode, query.Get("error_description"))
+	}
+	if inputs.Code == "" {
+		return nil, InvalidParameterError("code")
 	}
 
 	// Prevent open redirects by validating the return URL against allowed hosts.
@@ -359,10 +382,13 @@ func (auth WristbandAuth) HandleCallback(httpCtx HTTPContext) (*CallbackContext,
 
 	tokenReq := auth.CodeTokenRequest(inputs.Code, loginState.CodeVerifier)
 
-	// Exchange code for tokens
+	// Exchange code for tokens. An invalid or expired code (e.g. the callback URL was reloaded) restarts the login.
 	tokenResponse, err := tokenReq.Do(auth.httpClient)
 	if err != nil {
-		return nil, fmt.Errorf("failed to exchange code for tokens: %v", err)
+		if isInvalidGrantError(err) {
+			return nil, newCallbackRedirectError("invalid grant", tenantURL, RedirectReasonInvalidGrant)
+		}
+		return nil, fmt.Errorf("failed to exchange code for tokens: %w", err)
 	}
 
 	// Calculate token expiration buffer
@@ -388,7 +414,8 @@ func (auth WristbandAuth) HandleCallback(httpCtx HTTPContext) (*CallbackContext,
 	}, nil
 }
 
-// Session returns a *Session object from the callback context.
+// Session returns a *Session object from the callback context. It holds the user and tenant IDs and the tokens, but
+// not the rest of the user info, which stays available in ctx.UserInfo.
 func (ctx CallbackContext) Session() *Session {
 	expiresIn := time.Second * time.Duration(ctx.TokenResponse.ExpiresIn)
 	return &Session{
@@ -400,7 +427,6 @@ func (ctx CallbackContext) Session() *Session {
 		TenantId:             ctx.UserInfo.TenantId,
 		TenantName:           ctx.TenantName,
 		UserId:               ctx.UserInfo.Sub,
-		UserInfo:             ctx.UserInfo,
 	}
 }
 

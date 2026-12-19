@@ -2,11 +2,13 @@ package goauth
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 )
 
 const (
@@ -238,6 +240,62 @@ func (auth WristbandAuth) RefreshAccessToken(refreshToken string, scopes ...stri
 		Scopes:   scopes,
 	}, WithRefreshToken(refreshToken))
 	return req.Do(auth.httpClient)
+}
+
+// TokenData holds the tokens returned by RefreshTokenIfExpired.
+type TokenData struct {
+	// AccessToken is the new access token.
+	AccessToken string
+	// IDToken is the new ID token.
+	IDToken string
+	// RefreshToken is the refresh token returned by Wristband. It is empty when the refresh token wasn't rotated, in
+	// which case the current refresh token is still valid.
+	RefreshToken string
+	// ExpiresAt is when the access token expires, in milliseconds since the Unix epoch, with the
+	// TokenExpirationBuffer already subtracted.
+	ExpiresAt int64
+	// ExpiresIn is the access token lifetime in seconds, with the TokenExpirationBuffer already subtracted.
+	ExpiresIn int
+}
+
+// RefreshTokenIfExpired refreshes the access token when it has expired, i.e. when the current time has reached
+// expiresAt. It returns nil when the access token is still valid. expiresAt is in milliseconds since the Unix epoch,
+// as stored in Session.ExpiresAt, which already accounts for the TokenExpirationBuffer.
+//
+// Transient failures are retried, like other Wristband API calls. An invalid or expired refresh token returns a
+// WristbandError with the invalid_refresh_token code, and any other failure one with the unexpected_error code.
+func (auth WristbandAuth) RefreshTokenIfExpired(refreshToken string, expiresAt int64) (*TokenData, error) {
+	if refreshToken == "" {
+		return nil, errors.New("refresh token must be a valid string")
+	}
+	if expiresAt < 0 {
+		return nil, errors.New("the expiresAt field must be an integer greater than or equal to 0")
+	}
+
+	// Nothing to do if the access token is still valid.
+	if time.Now().UnixMilli() < expiresAt {
+		return nil, nil
+	}
+
+	tokenResponse, err := auth.RefreshAccessToken(refreshToken)
+	if err != nil {
+		if apiErr, ok := IsAPIError(err); ok && apiErr.StatusCode >= 400 && apiErr.StatusCode < 500 {
+			return nil, NewWristbandError("invalid_refresh_token", "Invalid Refresh Token")
+		}
+		return nil, NewWristbandError("unexpected_error", fmt.Sprintf("Unexpected Error: %v", err))
+	}
+
+	expiresIn := tokenResponse.ExpiresIn - auth.configResolver.GetTokenExpirationBuffer()
+	if expiresIn < 0 {
+		expiresIn = 0
+	}
+	return &TokenData{
+		AccessToken:  tokenResponse.AccessToken,
+		IDToken:      tokenResponse.IDToken,
+		RefreshToken: tokenResponse.RefreshToken,
+		ExpiresAt:    time.Now().Add(time.Duration(expiresIn) * time.Second).UnixMilli(),
+		ExpiresIn:    expiresIn,
+	}, nil
 }
 
 const (

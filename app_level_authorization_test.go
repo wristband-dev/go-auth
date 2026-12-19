@@ -311,20 +311,6 @@ func TestHandleCallback_MissingTenantSubdomain(t *testing.T) {
 	}
 }
 
-func TestWristbandApp_ClearAllLoginCookies_OnRootDomain(t *testing.T) {
-	app := WristbandApp{WristbandAuth: newAppLevelAuth(t, true, nil, "")}
-	req := httptest.NewRequest(http.MethodGet, "https://devs4you."+appLevelRootDomain+"/api/auth/callback", nil)
-	req.AddCookie(&http.Cookie{Name: "login#state1#1000", Value: "v"})
-	rec := httptest.NewRecorder()
-
-	app.clearAllLoginCookies(app.HTTPContext(rec, req))
-
-	cookies := loginStateSetCookies(t, rec)
-	if len(cookies) != 1 || cookies[0].Domain != appLevelRootDomain || cookies[0].MaxAge >= 0 {
-		t.Errorf("Expected the login state cookie to be cleared on the root domain, got %v", cookies)
-	}
-}
-
 func TestLogoutURL_AppLevel_UnresolvedTenant(t *testing.T) {
 	tests := []struct {
 		name                string
@@ -420,5 +406,63 @@ func TestConfigResolver_DerivedAndAppLevelConfigs(t *testing.T) {
 	}
 	if got := disabledResolver.GetParseTenantFromRootDomain(); got != "" {
 		t.Errorf("Expected no root domain without the placeholder, got %q", got)
+	}
+}
+
+func TestHandleLogin_LongReturnURLKeptInLoginStateCookie(t *testing.T) {
+	auth := newAppLevelAuth(t, false, nil, "")
+	returnURL := "https://" + appLevelRootDomain + "/" + strings.Repeat("a", 600)
+	req := httptest.NewRequest(http.MethodGet, "https://"+appLevelRootDomain+"/api/auth/login?tenant_name=acme&return_url="+url.QueryEscape(returnURL), nil)
+	rec := httptest.NewRecorder()
+
+	if _, err := auth.HandleLogin(auth.NewStandardHttpContext(rec, req), NewLoginOptions()); err != nil {
+		t.Fatalf("HandleLogin returned error: %v", err)
+	}
+	cookies := loginStateSetCookies(t, rec)
+	if len(cookies) != 1 {
+		t.Fatalf("Expected 1 login state cookie, got %d", len(cookies))
+	}
+	stateJSON, err := auth.cookieEncryption.ReadEncrypted(cookieRequestFor(cookies[0]), cookies[0].Name)
+	if err != nil {
+		t.Fatalf("Failed to decrypt login state cookie: %v", err)
+	}
+	var state LoginState
+	if err := json.Unmarshal([]byte(stateJSON), &state); err != nil {
+		t.Fatalf("Failed to parse login state: %v", err)
+	}
+	if state.ReturnURL != returnURL {
+		t.Errorf("Expected the %d-character return URL in the login state, got %d characters", len(returnURL), len(state.ReturnURL))
+	}
+}
+
+func TestHandleLogin_TenantDiscoveryStateLengthLimit(t *testing.T) {
+	appLevel := false
+	auth := newAppLevelAuth(t, false, &appLevel, "")
+
+	tests := []struct {
+		name      string
+		returnURL string
+		wantState bool
+	}{
+		// Exactly 512 raw characters, which is longer than 512 once URL encoded.
+		{"at the limit", "/" + strings.Repeat("%", TenantDiscoveryStateMaxLength-1), true},
+		{"over the limit", "/" + strings.Repeat("a", TenantDiscoveryStateMaxLength), false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "https://"+appLevelRootDomain+"/api/auth/login?return_url="+url.QueryEscape(tt.returnURL), nil)
+			loginURL, err := auth.HandleLogin(auth.NewStandardHttpContext(httptest.NewRecorder(), req), NewLoginOptions())
+			if err != nil {
+				t.Fatalf("HandleLogin returned error: %v", err)
+			}
+			parsed, _ := url.Parse(loginURL)
+			gotState := parsed.Query().Get("state")
+			if tt.wantState && gotState != tt.returnURL {
+				t.Errorf("Expected state %q, got %q", tt.returnURL, gotState)
+			}
+			if !tt.wantState && parsed.Query().Has("state") {
+				t.Errorf("Expected no state for a %d-character return URL", len(tt.returnURL))
+			}
+		})
 	}
 }
