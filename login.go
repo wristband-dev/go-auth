@@ -107,7 +107,9 @@ func (auth WristbandAuth) HandleLogin(httpCtx HTTPContext, options *LoginOptions
 		}
 		params := url.Values{}
 		params.Set("client_id", auth.Client.ClientID)
-		if returnURL := options.resolveReturnURL(httpCtx); returnURL != "" {
+		// Wristband rejects a state over 512 characters, so a longer return URL is left out. The length is checked
+		// on the raw value, since Wristband checks the decoded state.
+		if returnURL := options.resolveReturnURL(httpCtx); returnURL != "" && len(returnURL) <= TenantDiscoveryStateMaxLength {
 			params.Set("state", returnURL)
 		}
 		if customURL, err := auth.configResolver.GetCustomApplicationLoginPageURL(); err == nil && customURL != "" {
@@ -172,19 +174,17 @@ func (auth WristbandAuth) startAuthorizeRequest(httpCtx HTTPContext, options *Lo
 	return authReq.AuthorizeURL(httpCtx, baseURL), nil
 }
 
-// ReturnURLMaxLength is the maximum length of the return URL.
-const ReturnURLMaxLength = 450
+// TenantDiscoveryStateMaxLength is the maximum length of the return URL that can be passed to the Application-Level
+// Login (Tenant Discovery) Page in its state query parameter. A longer return URL is left out of that URL. Return URLs
+// stored in the Login State Cookie have no length limit.
+const TenantDiscoveryStateMaxLength = 512
 
 func (options *LoginOptions) resolveReturnURL(req HTTPContext) string {
 	// The return URL from the LoginOptions takes priority over the query param.
-	returnURL := req.Query().Get("return_url")
 	if options != nil && options.returnURL != "" {
-		returnURL = options.returnURL
+		return options.returnURL
 	}
-	if len(returnURL) > ReturnURLMaxLength {
-		return ""
-	}
-	return returnURL
+	return req.Query().Get("return_url")
 }
 
 func (auth WristbandAuth) loginBaseURL(req HTTPContext, options *LoginOptions) (string, error) {

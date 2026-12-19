@@ -45,14 +45,14 @@ func TestResolveReturnURL_OptionsOverrideQuery(t *testing.T) {
 	}
 }
 
-func TestResolveReturnURL_TooLong(t *testing.T) {
+func TestResolveReturnURL_NoLengthLimit(t *testing.T) {
 	ctx := newMockHTTPContext()
-	longURL := "https://example.com/" + strings.Repeat("a", ReturnURLMaxLength)
+	longURL := "https://example.com/" + strings.Repeat("a", 2000)
 	ctx.queryValues.Set("return_url", longURL)
 
 	got := (*LoginOptions)(nil).resolveReturnURL(ctx)
-	if got != "" {
-		t.Errorf("Expected empty string for URL exceeding max length, got %q", got)
+	if got != longURL {
+		t.Errorf("Expected the return URL to be kept at any length, got %d characters", len(got))
 	}
 }
 

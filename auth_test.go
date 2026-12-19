@@ -82,3 +82,10 @@ func TestDeriveLoginStateKey(t *testing.T) {
 		t.Error("Expected the same secret to always derive the same key")
 	}
 }
+
+// cookieRequestFor returns a cookie request that carries the given cookie.
+func cookieRequestFor(cookie *http.Cookie) cookies.CookieRequest {
+	req, _ := http.NewRequest(http.MethodGet, "https://app.example.com/", nil)
+	req.AddCookie(&http.Cookie{Name: cookie.Name, Value: cookie.Value})
+	return cookies.StandardRequest(req)
+}
