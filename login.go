@@ -205,11 +205,12 @@ func (auth WristbandAuth) loginBaseURL(req HTTPContext, options *LoginOptions) (
 		return "", ErrTenantNameNotFound
 	}
 
-	if options.defaultTenantCustomDomain != "" {
-		return options.defaultTenantCustomDomain, nil
+	// Defaults that aren't a valid hostname or DNS label are ignored, like the query parameters above.
+	if defaultTenantCustomDomain := toSafeDomainName(options.defaultTenantCustomDomain); defaultTenantCustomDomain != "" {
+		return defaultTenantCustomDomain, nil
 	}
-	if options.defaultTenantName != "" {
-		return strings.Join([]string{options.defaultTenantName, auth.configResolver.WristbandApplicationVanityDomain}, auth.separator()), nil
+	if defaultTenantName := toSafeTenantName(options.defaultTenantName); defaultTenantName != "" {
+		return strings.Join([]string{defaultTenantName, auth.configResolver.WristbandApplicationVanityDomain}, auth.separator()), nil
 	}
 	return "", ErrTenantNameNotFound
 }

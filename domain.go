@@ -3,6 +3,7 @@ package goauth
 import (
 	"log"
 	"net/http"
+	"regexp"
 	"strings"
 )
 
@@ -192,9 +193,38 @@ func (ac *AuthConfig) Client() ConfidentialClient {
 	}
 }
 
+// dnsLabelPattern matches one DNS label: letters, digits, and inner hyphens, up to 63 characters. A-Z and a-z are
+// listed instead of using the (?i) flag, which lets some non-ASCII letters (e.g. the Kelvin sign) match [a-z].
+const dnsLabelPattern = `[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?`
+
+// Go's $ only matches at the end of the text (without the m flag), so a trailing newline can't slip through.
+var (
+	tenantNameRegex = regexp.MustCompile(`^` + dnsLabelPattern + `$`)
+	domainNameRegex = regexp.MustCompile(`^(?:` + dnsLabelPattern + `\.)+` + dnsLabelPattern + `$`)
+)
+
+// toSafeTenantName returns the tenant name if it is a single DNS label, and an empty string otherwise. Tenant names
+// are used to build Wristband URL hosts, so anything else (e.g. "evil.com#") could send the user off Wristband.
+func toSafeTenantName(value string) string {
+	if tenantNameRegex.MatchString(value) {
+		return value
+	}
+	return ""
+}
+
+// toSafeDomainName returns the domain if it is a valid DNS hostname (two or more labels, with no port, path, or
+// credentials), and an empty string otherwise.
+func toSafeDomainName(value string) string {
+	if domainNameRegex.MatchString(value) {
+		return value
+	}
+	return ""
+}
+
 // RequestTenantName returns the tenant name from the request. When tenant subdomains are in use, it is the
 // leftmost label of a host directly under the root domain, and is empty for any other host (including the bare
-// root domain). Otherwise, it is the tenant_name query parameter.
+// root domain). Otherwise, it is the tenant_name query parameter. A tenant name that isn't a single DNS label is
+// ignored, as if no tenant name was passed.
 func (auth WristbandAuth) RequestTenantName(req RequestURI) (string, error) {
 	if rootDomain := auth.configResolver.GetParseTenantFromRootDomain(); rootDomain != "" {
 		host := req.Host()
@@ -205,9 +235,9 @@ func (auth WristbandAuth) RequestTenantName(req RequestURI) (string, error) {
 		if dotIdx <= 0 || !strings.EqualFold(host[dotIdx+1:], rootDomain) {
 			return "", nil
 		}
-		return host[:dotIdx], nil
+		return toSafeTenantName(host[:dotIdx]), nil
 	}
-	return req.Query().Get("tenant_name"), nil
+	return toSafeTenantName(req.Query().Get("tenant_name")), nil
 }
 
 // RequestCustomTenantName returns the custom tenant name from the request.
@@ -220,10 +250,10 @@ func (auth WristbandAuth) RequestCustomTenantName(req RequestURI) (string, bool)
 // caller skips over it and falls through to the next domain in its resolution precedence order.
 //
 // Validation only applies to domains supplied via the tenant_custom_domain query parameter,
-// which is attacker-controllable. Domains set directly in configuration by the developer are
-// trusted and are not validated.
+// which is attacker-controllable. A value that isn't a valid DNS hostname is skipped without
+// calling the Validate Custom Domain API.
 func (auth WristbandAuth) resolveValidTenantCustomDomain(tenantCustomDomain string) (string, error) {
-	if tenantCustomDomain == "" {
+	if toSafeDomainName(tenantCustomDomain) == "" {
 		return "", nil
 	}
 
