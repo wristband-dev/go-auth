@@ -20,6 +20,8 @@ type (
 		TenantCustomDomain   string `json:"tenantCustomDomain"`
 		// CustomData can be used for any additional session data.
 		CustomData map[string]any `json:"customData,omitempty"`
+		// CSRFToken is the session's CSRF token when CSRF protection is enabled. See WithCSRFProtection.
+		CSRFToken string `json:"csrfToken,omitempty"`
 	}
 
 	// SessionManager defines the interface for session management
@@ -48,7 +50,8 @@ func (auth WristbandAuth) NewApp(sessionMgr SessionManager, opts ...AppOption) W
 	return app
 }
 
-// AppOption is an interface for options that can be applied to modify the WristbandApp configuration. Unused for now.
+// AppOption is an interface for options that can be applied to modify the WristbandApp configuration, such as
+// WithCSRFProtection.
 type AppOption interface {
 	apply(*WristbandApp)
 }
@@ -65,6 +68,9 @@ type WristbandApp struct {
 	WristbandAuth
 	// SessionManager is used for reading and writing sessions.
 	SessionManager SessionManager
+
+	// csrf is the CSRF protection configuration, or nil when CSRF protection is disabled.
+	csrf *csrfConfig
 }
 
 // HTTPContext creates a new HTTPContext for the standard library request and response.
@@ -161,10 +167,14 @@ func (app WristbandApp) CallbackHandler(opts ...CallbackOption) http.HandlerFunc
 		if cfg.sessionCustomData != nil {
 			session.CustomData = cfg.sessionCustomData(*callbackContext)
 		}
+		if app.csrf != nil {
+			session.CSRFToken = newCSRFToken()
+		}
 		if err := app.SessionManager.StoreSession(res, req, session); err != nil {
 			http.Error(res, "Failed to store session", http.StatusInternalServerError)
 			return
 		}
+		app.writeCSRFCookie(res, session)
 
 		// Redirect to the validated return URL or default location
 		redirectURL := "/"
@@ -192,6 +202,7 @@ func (app WristbandApp) LogoutHandler(opts ...LogoutOption) http.HandlerFunc {
 		if err != nil {
 			if url, err := app.LogoutURL(httpContext, NewLogoutConfig()); err == nil {
 				// If no session, just redirect to Wristband logout
+				app.clearCSRFCookie(res)
 				http.Redirect(res, req, url, http.StatusFound)
 				return
 			}
@@ -217,6 +228,7 @@ func (app WristbandApp) LogoutHandler(opts ...LogoutOption) http.HandlerFunc {
 			http.Error(res, "Failed to clear session", http.StatusInternalServerError)
 			return
 		}
+		app.clearCSRFCookie(res)
 
 		// Redirect to Wristband logout
 		http.Redirect(res, req, url, http.StatusFound)

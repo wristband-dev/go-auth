@@ -36,7 +36,8 @@ func (m Middlewares) Apply(next http.Handler) http.Handler {
 // and refreshes the access token if it's expired.
 //
 // It responds with 401 Unauthorized when there is no session, or when the access token has expired and can't be
-// refreshed. The session is left in place in that case, so the client can decide to send the user to login. When
+// refreshed. With CSRF protection enabled (see WithCSRFProtection), it responds with 403 Forbidden when the request's
+// CSRF header doesn't match the session's CSRF token. The session is left in place in that case, so the client can decide to send the user to login. When
 // the session has no refresh token (the offline_access scope wasn't requested), the access token isn't refreshed.
 func (app WristbandApp) RequireAuthentication(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(res http.ResponseWriter, req *http.Request) {
@@ -44,6 +45,10 @@ func (app WristbandApp) RequireAuthentication(next http.Handler) http.Handler {
 		session, err := app.SessionManager.GetSession(req)
 		if err != nil {
 			res.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if !app.validCSRFRequest(req, session) {
+			res.WriteHeader(http.StatusForbidden)
 			return
 		}
 
@@ -71,6 +76,7 @@ func (app WristbandApp) RequireAuthentication(next http.Handler) http.Handler {
 			http.Error(res, "Failed to update session", http.StatusInternalServerError)
 			return
 		}
+		app.writeCSRFCookie(res, session)
 
 		next.ServeHTTP(res, req)
 	})
