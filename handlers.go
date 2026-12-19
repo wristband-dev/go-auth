@@ -3,7 +3,6 @@ package goauth
 import (
 	"encoding/json"
 	"net/http"
-	"strings"
 )
 
 type (
@@ -137,8 +136,7 @@ func (app WristbandApp) CallbackHandler(opts ...CallbackOption) http.HandlerFunc
 		callbackContext, err := app.HandleCallback(ctx)
 		if err != nil {
 			if redirectError, ok := IsRedirectError(err); ok {
-				// Clear the login state cookies so a fresh login can start.
-				app.clearAllLoginCookies(ctx)
+				// Restart the login. HandleCallback has already cleared this callback's login state cookie.
 				http.Redirect(res, req, redirectError.URL, http.StatusSeeOther)
 				return
 			}
@@ -152,9 +150,6 @@ func (app WristbandApp) CallbackHandler(opts ...CallbackOption) http.HandlerFunc
 			return
 		}
 
-		// Clear the login state cookie and any other remaining old login cookies
-		app.clearAllLoginCookies(ctx)
-
 		// Redirect to the validated return URL or default location
 		redirectURL := "/"
 		if cfg.redirectURL != "" {
@@ -165,17 +160,6 @@ func (app WristbandApp) CallbackHandler(opts ...CallbackOption) http.HandlerFunc
 		}
 
 		http.Redirect(res, req, redirectURL, http.StatusFound)
-	}
-}
-
-// clearAllLoginCookies removes all login state cookies from the request.
-func (app WristbandApp) clearAllLoginCookies(ctx HTTPContext) {
-	cookieDomain := app.loginStateCookieDomain()
-	allCookieNames := ctx.CookieRequest().Cookies()
-	for _, cookieName := range allCookieNames {
-		if strings.HasPrefix(cookieName, LoginStateCookiePrefix) {
-			clearCookie(ctx, cookieName, cookieDomain)
-		}
 	}
 }
 

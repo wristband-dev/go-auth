@@ -115,36 +115,35 @@ func parseLoginStateCookieName(cookieName string) (state string, timestamp int64
 // GetLoginStateCookie retrieves the login state from a cookie in the request and decrypts it using the CookieEncryption provided.
 func GetLoginStateCookie(cookieEncryption CookieEncryption, reqCtx HTTPContext) (LoginState, error) {
 	q := reqCtx.Query()
-	var s LoginState
 	if q == nil || !q.Has("state") {
-		return s, InvalidCallbackQueryParameterError("state")
+		return LoginState{}, InvalidCallbackQueryParameterError("state")
 	}
+	cookieName := findLoginStateCookieName(reqCtx, q.Get("state"))
+	if cookieName == "" {
+		return LoginState{}, ErrorNoLoginState
+	}
+	return readLoginStateCookie(cookieEncryption, reqCtx, cookieName)
+}
 
-	stateKey := q.Get("state")
-
-	// Find the cookie that matches the state key from query parameter
-	allCookieNames := reqCtx.CookieRequest().Cookies()
-	var matchingCookieName string
-
-	for _, cookieName := range allCookieNames {
-		if !strings.HasPrefix(cookieName, LoginStateCookiePrefix) {
-			continue
-		}
+// findLoginStateCookieName returns the name of the login state cookie for the given state, or an empty string when
+// the request doesn't carry one.
+func findLoginStateCookieName(reqCtx HTTPContext, stateKey string) string {
+	if stateKey == "" {
+		return ""
+	}
+	for _, cookieName := range reqCtx.CookieRequest().Cookies() {
 		state, _, err := parseLoginStateCookieName(cookieName)
-		if err != nil {
-			continue
-		}
-		if state == stateKey {
-			matchingCookieName = cookieName
-			break
+		if err == nil && state == stateKey {
+			return cookieName
 		}
 	}
+	return ""
+}
 
-	if matchingCookieName == "" {
-		return s, ErrorNoLoginState
-	}
-
-	stateJSON, err := cookieEncryption.ReadEncrypted(reqCtx.CookieRequest(), matchingCookieName)
+// readLoginStateCookie decrypts and parses the named login state cookie.
+func readLoginStateCookie(cookieEncryption CookieEncryption, reqCtx HTTPContext, cookieName string) (LoginState, error) {
+	var s LoginState
+	stateJSON, err := cookieEncryption.ReadEncrypted(reqCtx.CookieRequest(), cookieName)
 	if err != nil {
 		return s, err
 	}

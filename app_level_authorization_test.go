@@ -311,20 +311,6 @@ func TestHandleCallback_MissingTenantSubdomain(t *testing.T) {
 	}
 }
 
-func TestWristbandApp_ClearAllLoginCookies_OnRootDomain(t *testing.T) {
-	app := WristbandApp{WristbandAuth: newAppLevelAuth(t, true, nil, "")}
-	req := httptest.NewRequest(http.MethodGet, "https://devs4you."+appLevelRootDomain+"/api/auth/callback", nil)
-	req.AddCookie(&http.Cookie{Name: "login#state1#1000", Value: "v"})
-	rec := httptest.NewRecorder()
-
-	app.clearAllLoginCookies(app.HTTPContext(rec, req))
-
-	cookies := loginStateSetCookies(t, rec)
-	if len(cookies) != 1 || cookies[0].Domain != appLevelRootDomain || cookies[0].MaxAge >= 0 {
-		t.Errorf("Expected the login state cookie to be cleared on the root domain, got %v", cookies)
-	}
-}
-
 func TestLogoutURL_AppLevel_UnresolvedTenant(t *testing.T) {
 	tests := []struct {
 		name                string

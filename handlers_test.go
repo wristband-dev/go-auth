@@ -882,48 +882,6 @@ func TestCallbackContext_Session(t *testing.T) {
 	}
 }
 
-// Test clearAllLoginCookies
-
-func TestWristbandApp_ClearAllLoginCookies(t *testing.T) {
-	app := WristbandApp{}
-	mockCtx := newMockHTTPContext()
-	mockCookieReq := mockCtx.cookieRequest.(*mockCookieRequest)
-
-	// Add login cookies and a regular cookie
-	mockCookieReq.cookies["login#state1#1000"] = "val1"
-	mockCookieReq.cookies["login#state2#2000"] = "val2"
-	mockCookieReq.cookies["session-id"] = "sess-val"
-
-	app.clearAllLoginCookies(mockCtx)
-
-	if len(mockCtx.clearedCookies) != 2 {
-		t.Errorf("Expected 2 cookies cleared, got %d", len(mockCtx.clearedCookies))
-	}
-
-	clearedSet := make(map[string]bool)
-	for _, name := range mockCtx.clearedCookies {
-		clearedSet[name] = true
-	}
-	if !clearedSet["login#state1#1000"] || !clearedSet["login#state2#2000"] {
-		t.Error("Both login cookies should be cleared")
-	}
-	if clearedSet["session-id"] {
-		t.Error("Non-login cookie should not be cleared")
-	}
-}
-
-func TestWristbandApp_ClearAllLoginCookies_NoCookies(t *testing.T) {
-	app := WristbandApp{}
-	mockCtx := newMockHTTPContext()
-
-	// No cookies at all
-	app.clearAllLoginCookies(mockCtx)
-
-	if len(mockCtx.clearedCookies) != 0 {
-		t.Errorf("Expected 0 cookies cleared, got %d", len(mockCtx.clearedCookies))
-	}
-}
-
 // Test cookie cleanup functionality
 func TestWristbandAuth_CleanupOldLoginCookies(t *testing.T) {
 	auth := WristbandAuth{
