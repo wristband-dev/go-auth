@@ -13,7 +13,7 @@ import (
 func TestWithSessionContext_And_SessionFromContext(t *testing.T) {
 	session := &Session{
 		AccessToken: "tok-123",
-		UserInfo:    UserInfoResponse{Sub: "user-1"},
+		UserId:      "user-1",
 	}
 
 	ctx := WithSessionContext(context.Background(), session)
@@ -25,8 +25,8 @@ func TestWithSessionContext_And_SessionFromContext(t *testing.T) {
 	if got.AccessToken != "tok-123" {
 		t.Errorf("Expected AccessToken %q, got %q", "tok-123", got.AccessToken)
 	}
-	if got.UserInfo.Sub != "user-1" {
-		t.Errorf("Expected Sub %q, got %q", "user-1", got.UserInfo.Sub)
+	if got.UserId != "user-1" {
+		t.Errorf("Expected UserId %q, got %q", "user-1", got.UserId)
 	}
 }
 

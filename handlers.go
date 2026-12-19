@@ -6,19 +6,20 @@ import (
 )
 
 type (
-	// Session represents the user session after successful authentication
+	// Session represents the user session after successful authentication. It holds only IDs and tokens, so that a
+	// cookie-based session stays small. To keep other user info in the session, such as the email, copy it into
+	// CustomData with the WithSessionCustomData callback option.
 	Session struct {
-		AccessToken          string           `json:"accessToken"`
-		RefreshToken         string           `json:"refreshToken"`
-		ExpiresAt            int64            `json:"expiresAt"`
-		IdentityProviderName string           `json:"identityProviderName"`
-		UserInfo             UserInfoResponse `json:"userInfo"`
-		UserId               string           `json:"userId"`
-		TenantId             string           `json:"tenantId"`
-		TenantName           string           `json:"tenantName"`
-		TenantCustomDomain   string           `json:"tenantCustomDomain"`
+		AccessToken          string `json:"accessToken"`
+		RefreshToken         string `json:"refreshToken"`
+		ExpiresAt            int64  `json:"expiresAt"`
+		IdentityProviderName string `json:"identityProviderName"`
+		UserId               string `json:"userId"`
+		TenantId             string `json:"tenantId"`
+		TenantName           string `json:"tenantName"`
+		TenantCustomDomain   string `json:"tenantCustomDomain"`
 		// CustomData can be used for any additional session data.
-		CustomData map[string]any `json:"customData"`
+		CustomData map[string]any `json:"customData,omitempty"`
 	}
 
 	// SessionManager defines the interface for session management
@@ -102,6 +103,8 @@ type (
 	callbackHandlerConfig struct {
 		// redirectURL is the static url to redirect to after completing the callback.
 		redirectURL string
+		// sessionCustomData returns the custom data to store in the new session.
+		sessionCustomData func(CallbackContext) map[string]any
 	}
 
 	CallbackOption interface {
@@ -118,6 +121,15 @@ func (f callbackOptionFunc) apply(options *callbackHandlerConfig) {
 func WithCallbackRedirectURL(url string) CallbackOption {
 	return callbackOptionFunc(func(options *callbackHandlerConfig) {
 		options.redirectURL = url
+	})
+}
+
+// WithSessionCustomData sets a function that returns custom data to store in the session that the
+// WristbandApp.CallbackHandler creates, in Session.CustomData. Use it to keep user info from the callback, such as
+// the email in CallbackContext.UserInfo, which the session doesn't store by default.
+func WithSessionCustomData(fn func(CallbackContext) map[string]any) CallbackOption {
+	return callbackOptionFunc(func(options *callbackHandlerConfig) {
+		options.sessionCustomData = fn
 	})
 }
 
@@ -145,7 +157,11 @@ func (app WristbandApp) CallbackHandler(opts ...CallbackOption) http.HandlerFunc
 		}
 
 		// Store session using the session manager
-		if err := app.SessionManager.StoreSession(res, req, callbackContext.Session()); err != nil {
+		session := callbackContext.Session()
+		if cfg.sessionCustomData != nil {
+			session.CustomData = cfg.sessionCustomData(*callbackContext)
+		}
+		if err := app.SessionManager.StoreSession(res, req, session); err != nil {
 			http.Error(res, "Failed to store session", http.StatusInternalServerError)
 			return
 		}
@@ -207,7 +223,8 @@ func (app WristbandApp) LogoutHandler(opts ...LogoutOption) http.HandlerFunc {
 	}
 }
 
-// SessionEndpointResponse is the structure returned by the SessionHandler.
+// SessionEndpointResponse is the structure returned by the SessionHandler. Metadata is null unless a metadata
+// extractor is set with WithSessionMetadataExtractor.
 type SessionEndpointResponse struct {
 	UserId   string `json:"userId"`
 	TenantId string `json:"tenantId"`
@@ -258,8 +275,6 @@ func (app WristbandApp) SessionHandler(opts ...SessionHandlerOption) http.Handle
 		}
 		if cfg.sessionMetadataExtractor != nil {
 			resp.Metadata = cfg.sessionMetadataExtractor(*session)
-		} else {
-			resp.Metadata = session.UserInfo
 		}
 		respBytes, err := json.Marshal(resp)
 		if err != nil {

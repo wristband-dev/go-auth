@@ -212,3 +212,36 @@ func TestCallbackHandler_RedirectsWithoutClearingOtherLogins(t *testing.T) {
 		t.Errorf("Expected no login state cookies to be cleared, got %v", cleared)
 	}
 }
+
+func TestCallbackHandler_StoresOnlyIDsAndTokensWithCustomData(t *testing.T) {
+	auth := newAppLevelAuth(t, false, nil, "")
+	auth.httpClient = &http.Client{Transport: RoundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		body := `{"access_token":"at","refresh_token":"rt","expires_in":3600}`
+		if strings.Contains(req.URL.Path, "userinfo") {
+			body = `{"sub":"user-1","tnt_id":"tenant-1","email":"user@example.com","name":"User One"}`
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body)), Header: http.Header{}, Request: req}, nil
+	})}
+	sessionManager := newMockSessionManager()
+	app := auth.NewApp(sessionManager)
+	cookie, state := startTestLogin(t, auth, testLoginURL)
+	rec := httptest.NewRecorder()
+
+	app.CallbackHandler(WithSessionCustomData(func(ctx CallbackContext) map[string]any {
+		return map[string]any{"email": ctx.UserInfo.Email}
+	})).ServeHTTP(rec, callbackRequest(testCallbackURL+"&code=c&state="+state, cookie))
+
+	if rec.Code != http.StatusFound {
+		t.Fatalf("Expected 302, got %d: %s", rec.Code, rec.Body.String())
+	}
+	session := sessionManager.sessions["test-session"]
+	if session == nil {
+		t.Fatal("Expected a session to be stored")
+	}
+	if session.UserId != "user-1" || session.AccessToken != "at" {
+		t.Errorf("Expected user-1 with its access token, got %+v", session)
+	}
+	if session.CustomData["email"] != "user@example.com" {
+		t.Errorf("Expected the email in CustomData, got %v", session.CustomData)
+	}
+}

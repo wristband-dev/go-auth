@@ -163,13 +163,8 @@ func TestSession_JSONMarshaling(t *testing.T) {
 		AccessToken:  "test-access-token",
 		RefreshToken: "test-refresh-token",
 		ExpiresAt:    now.UnixMilli(),
-		UserInfo: UserInfoResponse{
-			Sub:      "test-user",
-			Email:    "test@example.com",
-			Name:     "Test User",
-			TenantId: "test-tenant",
-			IdpName:  "test-idp",
-		},
+		UserId:       "test-user",
+		TenantId:     "test-tenant",
 	}
 
 	data, err := json.Marshal(session)
@@ -201,8 +196,11 @@ func TestSession_JSONMarshaling(t *testing.T) {
 	if unmarshaled.AccessToken != session.AccessToken {
 		t.Errorf("Expected AccessToken %s, got %s", session.AccessToken, unmarshaled.AccessToken)
 	}
-	if unmarshaled.UserInfo.Sub != session.UserInfo.Sub {
-		t.Errorf("Expected UserInfo.Sub %s, got %s", session.UserInfo.Sub, unmarshaled.UserInfo.Sub)
+	if unmarshaled.UserId != session.UserId {
+		t.Errorf("Expected UserId %s, got %s", session.UserId, unmarshaled.UserId)
+	}
+	if strings.Contains(jsonStr, "userInfo") {
+		t.Errorf("The session should not store the full user info, got %s", jsonStr)
 	}
 }
 
@@ -426,7 +424,7 @@ func TestWristbandApp_LogoutHandler_Success(t *testing.T) {
 	session := &Session{
 		RefreshToken: "test-refresh-token",
 		TenantName:   "tenant1",
-		UserInfo:     UserInfoResponse{Sub: "test-user"},
+		UserId:       "test-user",
 	}
 	sessionManager.sessions["test-session"] = session
 
@@ -502,7 +500,7 @@ func TestWristbandApp_LogoutHandler_ClearSessionError(t *testing.T) {
 	sessionManager.clearErr = fmt.Errorf("clear error")
 	session := &Session{
 		TenantName: "tenant1",
-		UserInfo:   UserInfoResponse{Sub: "test-user"},
+		UserId:     "test-user",
 	}
 	sessionManager.sessions["test-session"] = session
 
@@ -536,11 +534,6 @@ func TestWristbandApp_SessionHandler_Success(t *testing.T) {
 	session := &Session{
 		UserId:   "test-user",
 		TenantId: "test-tenant-id",
-		UserInfo: UserInfoResponse{
-			Sub:      "test-user",
-			Email:    "test@example.com",
-			TenantId: "test-tenant-id",
-		},
 	}
 	sessionManager.sessions["test-session"] = session
 
@@ -568,14 +561,14 @@ func TestWristbandApp_SessionHandler_Success(t *testing.T) {
 		t.Fatalf("Failed to unmarshal response: %v", err)
 	}
 
-	if response.UserId != session.UserInfo.Sub {
-		t.Errorf("Expected UserId %s, got %s", session.UserInfo.Sub, response.UserId)
+	if response.UserId != session.UserId {
+		t.Errorf("Expected UserId %s, got %s", session.UserId, response.UserId)
 	}
-	if response.TenantId != session.UserInfo.TenantId {
-		t.Errorf("Expected TenantId %s, got %s", session.UserInfo.TenantId, response.TenantId)
+	if response.TenantId != session.TenantId {
+		t.Errorf("Expected TenantId %s, got %s", session.TenantId, response.TenantId)
 	}
-	if response.Metadata == nil {
-		t.Error("Metadata should not be nil")
+	if response.Metadata != nil {
+		t.Errorf("Metadata should be null without a metadata extractor, got %v", response.Metadata)
 	}
 }
 
@@ -584,10 +577,8 @@ func TestWristbandApp_SessionHandler_WithCustomMetadataExtractor(t *testing.T) {
 	session := &Session{
 		UserId:   "test-user",
 		TenantId: "test-tenant-id",
-		UserInfo: UserInfoResponse{
-			Sub:      "test-user-id",
-			TenantId: "test-tenant-id",
-			Name:     "Test User",
+		CustomData: map[string]any{
+			"name": "Test User",
 		},
 	}
 	sessionManager.sessions["test-session"] = session
@@ -601,8 +592,8 @@ func TestWristbandApp_SessionHandler_WithCustomMetadataExtractor(t *testing.T) {
 
 	handler := app.SessionHandler(WithSessionMetadataExtractor(func(s Session) any {
 		return map[string]string{
-			"custom_name": s.UserInfo.Name,
-			"custom_id":   s.UserInfo.Sub,
+			"custom_name": s.CustomData["name"].(string),
+			"custom_id":   s.UserId,
 		}
 	}))
 	handler(res, req)
@@ -625,8 +616,8 @@ func TestWristbandApp_SessionHandler_WithCustomMetadataExtractor(t *testing.T) {
 	if metadata["custom_name"] != "Test User" {
 		t.Errorf("Expected custom_name 'Test User', got %v", metadata["custom_name"])
 	}
-	if metadata["custom_id"] != "test-user-id" {
-		t.Errorf("Expected custom_id 'test-user-id', got %v", metadata["custom_id"])
+	if metadata["custom_id"] != "test-user" {
+		t.Errorf("Expected custom_id 'test-user', got %v", metadata["custom_id"])
 	}
 }
 
@@ -658,10 +649,6 @@ func TestWristbandApp_SessionHandler_MarshalError(t *testing.T) {
 	session := &Session{
 		UserId:   "test-user",
 		TenantId: "test-tenant-id",
-		UserInfo: UserInfoResponse{
-			Sub:      "test-user-id",
-			TenantId: "test-tenant-id",
-		},
 	}
 	sessionManager.sessions["test-session"] = session
 
@@ -777,7 +764,6 @@ func BenchmarkSessionHandler(b *testing.B) {
 	session := &Session{
 		UserId:   "test-user",
 		TenantId: "test-tenant-id",
-		UserInfo: UserInfoResponse{Sub: "test-user", TenantId: "test-tenant-id"},
 	}
 	sessionManager.sessions["test-session"] = session
 
@@ -801,13 +787,8 @@ func BenchmarkSessionJSONMarshaling(b *testing.B) {
 		AccessToken:  "test-access-token",
 		RefreshToken: "test-refresh-token",
 		ExpiresAt:    now.UnixMilli(),
-		UserInfo: UserInfoResponse{
-			Sub:      "test-user",
-			Email:    "test@example.com",
-			Name:     "Test User",
-			TenantId: "test-tenant",
-			IdpName:  "test-idp",
-		},
+		UserId:       "test-user",
+		TenantId:     "test-tenant",
 	}
 
 	b.ResetTimer()
@@ -871,8 +852,8 @@ func TestCallbackContext_Session(t *testing.T) {
 	if session.ExpiresAt == 0 {
 		t.Error("ExpiresAt should be set")
 	}
-	if session.UserInfo.Sub != "user-123" {
-		t.Errorf("Expected UserInfo.Sub %q, got %q", "user-123", session.UserInfo.Sub)
+	if session.UserId != "user-123" || session.TenantId != "tenant-abc" {
+		t.Errorf("Expected user-123 in tenant-abc, got %q in %q", session.UserId, session.TenantId)
 	}
 	if session.TenantName != "acme" {
 		t.Errorf("Expected TenantName %q, got %q", "acme", session.TenantName)

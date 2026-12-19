@@ -414,7 +414,8 @@ func (auth WristbandAuth) HandleCallback(httpCtx HTTPContext) (*CallbackContext,
 	}, nil
 }
 
-// Session returns a *Session object from the callback context.
+// Session returns a *Session object from the callback context. It holds the user and tenant IDs and the tokens, but
+// not the rest of the user info, which stays available in ctx.UserInfo.
 func (ctx CallbackContext) Session() *Session {
 	expiresIn := time.Second * time.Duration(ctx.TokenResponse.ExpiresIn)
 	return &Session{
@@ -426,7 +427,6 @@ func (ctx CallbackContext) Session() *Session {
 		TenantId:             ctx.UserInfo.TenantId,
 		TenantName:           ctx.TenantName,
 		UserId:               ctx.UserInfo.Sub,
-		UserInfo:             ctx.UserInfo,
 	}
 }
 
