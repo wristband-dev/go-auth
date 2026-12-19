@@ -1,7 +1,12 @@
 package goauth
 
 import (
+	"bytes"
+	"log"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
+	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -311,5 +316,20 @@ func TestAuthorizeURL_WithoutNonce(t *testing.T) {
 
 	if parsedURL.Query().Get("nonce") != "" {
 		t.Error("nonce should not be present when empty")
+	}
+}
+
+func TestAuthorizeURL_DoesNotLog(t *testing.T) {
+	var buf bytes.Buffer
+	log.SetOutput(&buf)
+	defer log.SetOutput(os.Stderr)
+
+	auth := newAppLevelAuth(t, false, nil, "")
+	req := httptest.NewRequest(http.MethodGet, "https://"+appLevelRootDomain+"/api/auth/login?tenant_name=acme&login_hint=user@example.com", nil)
+	if _, err := auth.HandleLogin(auth.NewStandardHttpContext(httptest.NewRecorder(), req), NewLoginOptions()); err != nil {
+		t.Fatalf("HandleLogin returned error: %v", err)
+	}
+	if buf.Len() != 0 {
+		t.Errorf("Expected login not to log anything, got %q", buf.String())
 	}
 }
