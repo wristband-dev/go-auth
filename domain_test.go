@@ -29,8 +29,8 @@ func TestNewAuthConfig_Defaults(t *testing.T) {
 	if len(cfg.Scopes) != len(DefaultScopes) || !hasAll(cfg.Scopes, DefaultScopes...) {
 		t.Errorf("Expected %d default scopes, got %d", len(DefaultScopes), len(cfg.Scopes))
 	}
-	if cfg.LoginStateSecret == "" {
-		t.Error("LoginStateSecret should be auto-generated when not provided")
+	if cfg.LoginStateSecret != "" {
+		t.Errorf("LoginStateSecret should stay empty when not provided so it falls back to the client secret, got %q", cfg.LoginStateSecret)
 	}
 }
 

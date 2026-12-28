@@ -3,23 +3,25 @@ package goauth
 import (
 	"encoding/json"
 	"net/http"
-	"strings"
 )
 
 type (
-	// Session represents the user session after successful authentication
+	// Session represents the user session after successful authentication. It holds only IDs and tokens, so that a
+	// cookie-based session stays small. To keep other user info in the session, such as the email, copy it into
+	// CustomData with the WithSessionCustomData callback option.
 	Session struct {
-		AccessToken          string           `json:"accessToken"`
-		RefreshToken         string           `json:"refreshToken"`
-		ExpiresAt            int64            `json:"expiresAt"`
-		IdentityProviderName string           `json:"identityProviderName"`
-		UserInfo             UserInfoResponse `json:"userInfo"`
-		UserId               string           `json:"userId"`
-		TenantId             string           `json:"tenantId"`
-		TenantName           string           `json:"tenantName"`
-		TenantCustomDomain   string           `json:"tenantCustomDomain"`
+		AccessToken          string `json:"accessToken"`
+		RefreshToken         string `json:"refreshToken"`
+		ExpiresAt            int64  `json:"expiresAt"`
+		IdentityProviderName string `json:"identityProviderName"`
+		UserId               string `json:"userId"`
+		TenantId             string `json:"tenantId"`
+		TenantName           string `json:"tenantName"`
+		TenantCustomDomain   string `json:"tenantCustomDomain"`
 		// CustomData can be used for any additional session data.
-		CustomData map[string]any `json:"customData"`
+		CustomData map[string]any `json:"customData,omitempty"`
+		// CSRFToken is the session's CSRF token when CSRF protection is enabled. See WithCSRFProtection.
+		CSRFToken string `json:"csrfToken,omitempty"`
 	}
 
 	// SessionManager defines the interface for session management
@@ -48,7 +50,8 @@ func (auth WristbandAuth) NewApp(sessionMgr SessionManager, opts ...AppOption) W
 	return app
 }
 
-// AppOption is an interface for options that can be applied to modify the WristbandApp configuration. Unused for now.
+// AppOption is an interface for options that can be applied to modify the WristbandApp configuration, such as
+// WithCSRFProtection.
 type AppOption interface {
 	apply(*WristbandApp)
 }
@@ -65,6 +68,9 @@ type WristbandApp struct {
 	WristbandAuth
 	// SessionManager is used for reading and writing sessions.
 	SessionManager SessionManager
+
+	// csrf is the CSRF protection configuration, or nil when CSRF protection is disabled.
+	csrf *csrfConfig
 }
 
 // HTTPContext creates a new HTTPContext for the standard library request and response.
@@ -103,6 +109,8 @@ type (
 	callbackHandlerConfig struct {
 		// redirectURL is the static url to redirect to after completing the callback.
 		redirectURL string
+		// sessionCustomData returns the custom data to store in the new session.
+		sessionCustomData func(CallbackContext) map[string]any
 	}
 
 	CallbackOption interface {
@@ -122,6 +130,15 @@ func WithCallbackRedirectURL(url string) CallbackOption {
 	})
 }
 
+// WithSessionCustomData sets a function that returns custom data to store in the session that the
+// WristbandApp.CallbackHandler creates, in Session.CustomData. Use it to keep user info from the callback, such as
+// the email in CallbackContext.UserInfo, which the session doesn't store by default.
+func WithSessionCustomData(fn func(CallbackContext) map[string]any) CallbackOption {
+	return callbackOptionFunc(func(options *callbackHandlerConfig) {
+		options.sessionCustomData = fn
+	})
+}
+
 // CallbackHandler creates a middleware for handling the OAuth callback
 func (app WristbandApp) CallbackHandler(opts ...CallbackOption) http.HandlerFunc {
 	cfg := callbackHandlerConfig{}
@@ -137,8 +154,7 @@ func (app WristbandApp) CallbackHandler(opts ...CallbackOption) http.HandlerFunc
 		callbackContext, err := app.HandleCallback(ctx)
 		if err != nil {
 			if redirectError, ok := IsRedirectError(err); ok {
-				// Clear the login state cookies so a fresh login can start.
-				app.clearAllLoginCookies(ctx)
+				// Restart the login. HandleCallback has already cleared this callback's login state cookie.
 				http.Redirect(res, req, redirectError.URL, http.StatusSeeOther)
 				return
 			}
@@ -147,13 +163,18 @@ func (app WristbandApp) CallbackHandler(opts ...CallbackOption) http.HandlerFunc
 		}
 
 		// Store session using the session manager
-		if err := app.SessionManager.StoreSession(res, req, callbackContext.Session()); err != nil {
+		session := callbackContext.Session()
+		if cfg.sessionCustomData != nil {
+			session.CustomData = cfg.sessionCustomData(*callbackContext)
+		}
+		if app.csrf != nil {
+			session.CSRFToken = newCSRFToken()
+		}
+		if err := app.SessionManager.StoreSession(res, req, session); err != nil {
 			http.Error(res, "Failed to store session", http.StatusInternalServerError)
 			return
 		}
-
-		// Clear the login state cookie and any other remaining old login cookies
-		app.clearAllLoginCookies(ctx)
+		app.writeCSRFCookie(res, session)
 
 		// Redirect to the validated return URL or default location
 		redirectURL := "/"
@@ -165,17 +186,6 @@ func (app WristbandApp) CallbackHandler(opts ...CallbackOption) http.HandlerFunc
 		}
 
 		http.Redirect(res, req, redirectURL, http.StatusFound)
-	}
-}
-
-// clearAllLoginCookies removes all login state cookies from the request.
-func (app WristbandApp) clearAllLoginCookies(ctx HTTPContext) {
-	cookieDomain := app.loginStateCookieDomain()
-	allCookieNames := ctx.CookieRequest().Cookies()
-	for _, cookieName := range allCookieNames {
-		if strings.HasPrefix(cookieName, LoginStateCookiePrefix) {
-			clearCookie(ctx, cookieName, cookieDomain)
-		}
 	}
 }
 
@@ -192,6 +202,7 @@ func (app WristbandApp) LogoutHandler(opts ...LogoutOption) http.HandlerFunc {
 		if err != nil {
 			if url, err := app.LogoutURL(httpContext, NewLogoutConfig()); err == nil {
 				// If no session, just redirect to Wristband logout
+				app.clearCSRFCookie(res)
 				http.Redirect(res, req, url, http.StatusFound)
 				return
 			}
@@ -217,13 +228,15 @@ func (app WristbandApp) LogoutHandler(opts ...LogoutOption) http.HandlerFunc {
 			http.Error(res, "Failed to clear session", http.StatusInternalServerError)
 			return
 		}
+		app.clearCSRFCookie(res)
 
 		// Redirect to Wristband logout
 		http.Redirect(res, req, url, http.StatusFound)
 	}
 }
 
-// SessionEndpointResponse is the structure returned by the SessionHandler.
+// SessionEndpointResponse is the structure returned by the SessionHandler. Metadata is null unless a metadata
+// extractor is set with WithSessionMetadataExtractor.
 type SessionEndpointResponse struct {
 	UserId   string `json:"userId"`
 	TenantId string `json:"tenantId"`
@@ -274,8 +287,6 @@ func (app WristbandApp) SessionHandler(opts ...SessionHandlerOption) http.Handle
 		}
 		if cfg.sessionMetadataExtractor != nil {
 			resp.Metadata = cfg.sessionMetadataExtractor(*session)
-		} else {
-			resp.Metadata = session.UserInfo
 		}
 		respBytes, err := json.Marshal(resp)
 		if err != nil {

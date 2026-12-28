@@ -139,11 +139,13 @@ func (auth WristbandAuth) LogoutURL(req RequestURI, config LogoutConfig) (string
 var ErrTenantNameNotFound = fmt.Errorf("no tenant name resolvable")
 
 func (auth WristbandAuth) logoutHost(req RequestURI, options LogoutConfig) (string, error) {
-	if options.tenantCustomDomain != "" {
-		return options.tenantCustomDomain, nil
+	// A tenant custom domain or tenant name that isn't a valid hostname or DNS label is ignored, so resolution falls
+	// through to the next option instead of building a logout URL on an arbitrary host.
+	if tenantCustomDomain := toSafeDomainName(options.tenantCustomDomain); tenantCustomDomain != "" {
+		return tenantCustomDomain, nil
 	}
-	if options.tenantName != "" {
-		return strings.Join([]string{options.tenantName, auth.configResolver.WristbandApplicationVanityDomain}, auth.separator()), nil
+	if tenantName := toSafeTenantName(options.tenantName); tenantName != "" {
+		return strings.Join([]string{tenantName, auth.configResolver.WristbandApplicationVanityDomain}, auth.separator()), nil
 	}
 	// An invalid tenant custom domain is skipped over rather than failing the logout, so
 	// resolution falls through to the next domain in the precedence order below.

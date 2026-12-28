@@ -2,7 +2,6 @@ package goauth
 
 import (
 	"fmt"
-	"log"
 	"net/url"
 	"slices"
 	"strings"
@@ -75,10 +74,7 @@ func (req AuthorizeRequest) AuthorizeURL(httpCtx HTTPContext, baseURL string) st
 		params.Set("code_challenge_method", "S256")
 	}
 
-	endpoint := fmt.Sprintf("https://%s/api/v1%s?%s", baseURL, DefaultAuthorizeEndpoint, params.Encode())
-	log.Printf("Authorize URL: %s\n", endpoint)
-
-	return endpoint
+	return fmt.Sprintf("https://%s/api/v1%s?%s", baseURL, DefaultAuthorizeEndpoint, params.Encode())
 }
 
 // WithScopes sets the scopes for an AuthorizeRequest.
