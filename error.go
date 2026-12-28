@@ -1,6 +1,7 @@
 package goauth
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 )
@@ -91,11 +92,26 @@ func RequestError(queryValues QueryValueResolver) error {
 	}
 }
 
+// Reasons a callback returns a RedirectError, in RedirectError.Reason.
+const (
+	// RedirectReasonMissingLoginState means the request had no Login State Cookie for the callback's state, e.g.
+	// because it expired in the browser or the callback was opened in another browser.
+	RedirectReasonMissingLoginState = "missing_login_state"
+	// RedirectReasonInvalidLoginState means the Login State Cookie couldn't be decrypted, or has expired.
+	RedirectReasonInvalidLoginState = "invalid_login_state"
+	// RedirectReasonLoginRequired means Wristband returned a login_required error.
+	RedirectReasonLoginRequired = "login_required"
+	// RedirectReasonInvalidGrant means the authorization code was invalid or expired, e.g. the callback URL was
+	// reloaded.
+	RedirectReasonInvalidGrant = "invalid_grant"
+)
+
 // RedirectError represents an error that requires a redirect.
 type RedirectError struct {
 	Message string
 	URL     string
-	Reason  string
+	// Reason is one of the RedirectReason constants when the error comes from HandleCallback.
+	Reason string
 }
 
 func (e RedirectError) Error() string {
@@ -108,6 +124,23 @@ func NewRedirectError(err, url string) error {
 		Message: err,
 		URL:     url,
 	}
+}
+
+// newCallbackRedirectError creates a RedirectError for the callback with the reason the login has to restart.
+func newCallbackRedirectError(message, url, reason string) error {
+	return &RedirectError{Message: message, URL: url, Reason: reason}
+}
+
+// isInvalidGrantError reports whether a token request failed with an OAuth invalid_grant error.
+func isInvalidGrantError(err error) bool {
+	apiErr, ok := IsAPIError(err)
+	if !ok || apiErr.StatusCode < 400 || apiErr.StatusCode >= 500 {
+		return false
+	}
+	var body struct {
+		Error string `json:"error"`
+	}
+	return json.Unmarshal([]byte(apiErr.Body), &body) == nil && body.Error == "invalid_grant"
 }
 
 // IsRedirectError checks if the error is a RedirectError.

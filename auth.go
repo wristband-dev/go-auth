@@ -1,11 +1,11 @@
 package goauth
 
 import (
+	"crypto/sha256"
 	"fmt"
 	"net/http"
 
 	"github.com/wristband-dev/go-auth/cookies"
-	"github.com/wristband-dev/go-auth/rand"
 )
 
 // WristbandAuth creates a WristbandAuth instance from this AuthConfig.
@@ -33,16 +33,7 @@ func (ac *AuthConfig) WristbandAuth(opts ...AuthOption) (WristbandAuth, error) {
 
 	// Set up cookie encryption
 	if auth.cookieEncryption == nil {
-		// Use LoginStateSecret if provided, otherwise use ClientSecret
-		key := []byte(resolver.getLoginStateSecret())
-		if len(key) < 32 {
-			// Generate a random key if the secret is too short
-			key = rand.GenerateRandomKey(32)
-		} else if len(key) > 32 {
-			// Truncate to 32 bytes if too long
-			key = key[:32]
-		}
-		auth.cookieEncryption, err = cookies.NewCookieEncryptor(key)
+		auth.cookieEncryption, err = cookies.NewCookieEncryptor(deriveLoginStateKey(resolver.getLoginStateSecret()))
 		if err != nil {
 			return WristbandAuth{}, err
 		}
@@ -52,6 +43,14 @@ func (ac *AuthConfig) WristbandAuth(opts ...AuthOption) (WristbandAuth, error) {
 	auth.tokenURL = fmt.Sprintf("https://%s", auth.endpointRoot+auth.tokenEndpoint)
 
 	return auth, nil
+}
+
+// deriveLoginStateKey derives the 32-byte AES-256 key for login state cookies from the login state secret (or the
+// client secret when no login state secret is set). Hashing uses every character of the secret, and gives every
+// instance of the application the same key, so a login can start on one instance and finish on another.
+func deriveLoginStateKey(secret string) []byte {
+	key := sha256.Sum256([]byte(secret))
+	return key[:]
 }
 
 // WristbandAuth provides the configuration and methods for authenticating with Wristband.

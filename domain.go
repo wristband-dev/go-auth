@@ -1,12 +1,10 @@
 package goauth
 
 import (
-	"fmt"
 	"log"
 	"net/http"
+	"regexp"
 	"strings"
-
-	"github.com/wristband-dev/go-auth/rand"
 )
 
 // Auth related constants
@@ -42,18 +40,14 @@ type AuthConfig struct {
 	// OPTIONAL
 
 	// LoginStateSecret is a secret (32 or more characters in length) used for encryption and decryption
-	// of login state cookies. If not provided, it will default to using the client secret.
+	// of login state cookies. If not provided, it will default to using the client secret, so that every
+	// instance of your application can decrypt login state cookies created by any other instance.
 	// For enhanced security, it is recommended to provide a value that is unique from the client secret.
 	LoginStateSecret string `json:"login_state_secret,omitempty"`
 
 	// DangerouslyDisableSecureCookies if set to true, the "Secure" attribute will not be
 	// included in any cookie settings. This should only be done when testing in local development.
 	DangerouslyDisableSecureCookies bool `json:"dangerously_disable_secure_cookies"`
-
-	// ParseTenantFromRootDomain is the root domain for your application from which to parse
-	// out the tenant domain name. Indicates whether tenant subdomains are used for authentication.
-	// This field is auto-configurable.
-	ParseTenantFromRootDomain string `json:"parse_tenant_from_root_domain,omitempty"`
 
 	// Scopes are the scopes required for authentication. Defaults to ["openid", "offline_access", "email"]
 	Scopes []string `json:"scopes,omitempty"`
@@ -73,6 +67,10 @@ type AuthConfig struct {
 	// Required when AutoConfigureEnabled is false. If auto-configure is enabled, then the static values will take precedence.
 	*SdkConfiguration
 
+	// applicationAuthorizationRequestsEnabled overrides the auto-configured value when set.
+	// See WithApplicationAuthorizationRequestsEnabled.
+	applicationAuthorizationRequestsEnabled *bool
+
 	httpClient *http.Client
 }
 
@@ -89,10 +87,6 @@ func NewAuthConfig(clientID, clientSecret, wristbandDomain string, opts ...AuthC
 	}
 	for _, opt := range opts {
 		opt.apply(ac)
-	}
-
-	if len(ac.LoginStateSecret) == 0 {
-		ac.LoginStateSecret = string(rand.GenerateRandomKey(32))
 	}
 	return ac
 }
@@ -140,10 +134,13 @@ func WithAutoConfigurableConfigs(configuration SdkConfiguration) AuthConfigOptio
 	})
 }
 
-// WithParseTenantFromRootDomain sets the ParseTenantFromRootDomain field.
-func WithParseTenantFromRootDomain(rootDomain string) AuthConfigOption {
+// WithApplicationAuthorizationRequestsEnabled sets whether application-level authorization requests are enabled,
+// overriding the value from the SDK Auto-Configuration Endpoint. It defaults to true. When enabled, if login cannot
+// resolve a tenant from the request, the user is redirected to the Wristband Authorize Endpoint on the application
+// vanity domain, and Wristband handles tenant discovery within that same authorization flow.
+func WithApplicationAuthorizationRequestsEnabled(enabled bool) AuthConfigOption {
 	return authConfigOptionFunc(func(c *AuthConfig) {
-		c.ParseTenantFromRootDomain = rootDomain
+		c.applicationAuthorizationRequestsEnabled = &enabled
 	})
 }
 
@@ -196,19 +193,51 @@ func (ac *AuthConfig) Client() ConfidentialClient {
 	}
 }
 
-// RequestTenantName returns the tenant name from the request.
+// dnsLabelPattern matches one DNS label: letters, digits, and inner hyphens, up to 63 characters. A-Z and a-z are
+// listed instead of using the (?i) flag, which lets some non-ASCII letters (e.g. the Kelvin sign) match [a-z].
+const dnsLabelPattern = `[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?`
+
+// Go's $ only matches at the end of the text (without the m flag), so a trailing newline can't slip through.
+var (
+	tenantNameRegex = regexp.MustCompile(`^` + dnsLabelPattern + `$`)
+	domainNameRegex = regexp.MustCompile(`^(?:` + dnsLabelPattern + `\.)+` + dnsLabelPattern + `$`)
+)
+
+// toSafeTenantName returns the tenant name if it is a single DNS label, and an empty string otherwise. Tenant names
+// are used to build Wristband URL hosts, so anything else (e.g. "evil.com#") could send the user off Wristband.
+func toSafeTenantName(value string) string {
+	if tenantNameRegex.MatchString(value) {
+		return value
+	}
+	return ""
+}
+
+// toSafeDomainName returns the domain if it is a valid DNS hostname (two or more labels, with no port, path, or
+// credentials), and an empty string otherwise.
+func toSafeDomainName(value string) string {
+	if domainNameRegex.MatchString(value) {
+		return value
+	}
+	return ""
+}
+
+// RequestTenantName returns the tenant name from the request. When tenant subdomains are in use, it is the
+// leftmost label of a host directly under the root domain, and is empty for any other host (including the bare
+// root domain). Otherwise, it is the tenant_name query parameter. A tenant name that isn't a single DNS label is
+// ignored, as if no tenant name was passed.
 func (auth WristbandAuth) RequestTenantName(req RequestURI) (string, error) {
-	if parseTenantName := auth.configResolver.GetParseTenantFromRootDomain(); parseTenantName != "" {
+	if rootDomain := auth.configResolver.GetParseTenantFromRootDomain(); rootDomain != "" {
 		host := req.Host()
 		if portIdx := strings.Index(host, ":"); portIdx > 0 {
 			host = host[:portIdx]
 		}
-		if !strings.HasSuffix(host, parseTenantName) {
-			return parseTenantName, fmt.Errorf("%s is not a valid tenant name", parseTenantName)
+		dotIdx := strings.Index(host, ".")
+		if dotIdx <= 0 || !strings.EqualFold(host[dotIdx+1:], rootDomain) {
+			return "", nil
 		}
-		return strings.TrimSuffix(host, "."+parseTenantName), nil
+		return toSafeTenantName(host[:dotIdx]), nil
 	}
-	return req.Query().Get("tenant_name"), nil
+	return toSafeTenantName(req.Query().Get("tenant_name")), nil
 }
 
 // RequestCustomTenantName returns the custom tenant name from the request.
@@ -221,10 +250,10 @@ func (auth WristbandAuth) RequestCustomTenantName(req RequestURI) (string, bool)
 // caller skips over it and falls through to the next domain in its resolution precedence order.
 //
 // Validation only applies to domains supplied via the tenant_custom_domain query parameter,
-// which is attacker-controllable. Domains set directly in configuration by the developer are
-// trusted and are not validated.
+// which is attacker-controllable. A value that isn't a valid DNS hostname is skipped without
+// calling the Validate Custom Domain API.
 func (auth WristbandAuth) resolveValidTenantCustomDomain(tenantCustomDomain string) (string, error) {
-	if tenantCustomDomain == "" {
+	if toSafeDomainName(tenantCustomDomain) == "" {
 		return "", nil
 	}
 
@@ -266,7 +295,9 @@ const DefaultTokenExpirationBuffer = 60
 type SdkConfiguration struct {
 	// REQUIRED
 
-	// LoginURL is the URL for initiating the login request
+	// LoginURL is the URL for initiating the login request. If using tenant subdomains, it must contain the
+	// {tenant_name} placeholder exactly once, as the leftmost part of the hostname. The root domain for parsing
+	// tenant subdomains is derived from it by removing the {tenant_name} subdomain.
 	LoginURL string `json:"login_url"`
 
 	// CONDITIONAL - null if 2+ redirect URIs are configured for the OAuth2 Client in Wristband.
@@ -284,4 +315,12 @@ type SdkConfiguration struct {
 
 	// LoginURLTenantDomainSuffix is the tenant domain suffix for the login URL when using tenant subdomains
 	LoginURLTenantDomainSuffix string `json:"login_url_tenant_domain_suffix,omitempty"`
+
+	// ApplicationAuthorizationRequestsEnabled indicates whether application-level authorization requests are
+	// enabled. When nil, it defaults to true.
+	ApplicationAuthorizationRequestsEnabled *bool `json:"application_authorization_requests_enabled,omitempty"`
+
+	// FallbackLoginURL is the login URL without the {tenant_name} subdomain, used when a tenant cannot be resolved
+	// and application-level authorization requests are enabled.
+	FallbackLoginURL string `json:"fallback_login_url,omitempty"`
 }

@@ -102,15 +102,32 @@ func (auth WristbandAuth) LogoutURL(req RequestURI, config LogoutConfig) (string
 			return "", err
 		}
 
+		// First try falling back to the logout redirect URL when the tenant cannot be resolved.
 		if config.redirectURL != "" {
 			return config.redirectURL, nil
 		}
+
+		// If app-level authorization requests are enabled, then redirect to the application's own Login Endpoint
+		// to start a new app-level authorization flow. That is the login URL without the {tenant_name}
+		// subdomain if it contains the placeholder, or the login URL as is otherwise.
+		if auth.configResolver.GetApplicationAuthorizationRequestsEnabled() {
+			loginURL, loginURLErr := auth.configResolver.GetLoginURL()
+			if loginURLErr != nil {
+				return "", loginURLErr
+			}
+			if !strings.Contains(loginURL, TenantNameToken) {
+				return loginURL, nil
+			}
+			return auth.configResolver.GetFallbackLoginURL()
+		}
+
+		// Otherwise, fall back to the custom or Wristband-hosted Application-Level Login Page.
 		customLogin, customLoginErr := auth.configResolver.GetCustomApplicationLoginPageURL()
 		if customLoginErr != nil {
 			return "", customLoginErr
 		}
 		if customLogin != "" {
-			return customLogin, nil
+			return fmt.Sprintf("%s?client_id=%s", customLogin, auth.Client.ClientID), nil
 		}
 		return fmt.Sprintf("https://%s/login?client_id=%s", auth.configResolver.WristbandApplicationVanityDomain, auth.Client.ClientID), nil
 	}
@@ -122,11 +139,13 @@ func (auth WristbandAuth) LogoutURL(req RequestURI, config LogoutConfig) (string
 var ErrTenantNameNotFound = fmt.Errorf("no tenant name resolvable")
 
 func (auth WristbandAuth) logoutHost(req RequestURI, options LogoutConfig) (string, error) {
-	if options.tenantCustomDomain != "" {
-		return options.tenantCustomDomain, nil
+	// A tenant custom domain or tenant name that isn't a valid hostname or DNS label is ignored, so resolution falls
+	// through to the next option instead of building a logout URL on an arbitrary host.
+	if tenantCustomDomain := toSafeDomainName(options.tenantCustomDomain); tenantCustomDomain != "" {
+		return tenantCustomDomain, nil
 	}
-	if options.tenantName != "" {
-		return strings.Join([]string{options.tenantName, auth.configResolver.WristbandApplicationVanityDomain}, auth.separator()), nil
+	if tenantName := toSafeTenantName(options.tenantName); tenantName != "" {
+		return strings.Join([]string{tenantName, auth.configResolver.WristbandApplicationVanityDomain}, auth.separator()), nil
 	}
 	// An invalid tenant custom domain is skipped over rather than failing the logout, so
 	// resolution falls through to the next domain in the precedence order below.

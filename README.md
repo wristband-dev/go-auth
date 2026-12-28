@@ -62,7 +62,8 @@ Learn more about Wristband's authentication patterns:
 - [Usage](#usage)
   - [1) Initialize the SDK](#1-initialize-the-sdk)
   - [2) Set Up Session Storage](#2-set-up-session-storage)
-  - [3) Set Up Auth Middleware](#2-set-up-auth-middleware)
+  - [3) Set Up Auth Middleware](#3-set-up-auth-middleware)
+    - [CSRF Protection (Optional)](#csrf-protection-optional)
   - [4) Add Auth Endpoints](#4-add-auth-endpoints)
     - [Login Endpoint](#login-endpoint)
     - [Callback Endpoint](#callback-endpoint)
@@ -207,12 +208,18 @@ type GorillaSessionManager struct {
 	store sessions.Store
 }
 
-func NewSessionStore(secret []byte, secureCookies bool) goauth.SessionManager {
-	store := sessions.NewCookieStore(secret, nil)
+// NewSessionStore creates a cookie-based session store. authKey signs the session cookie, and encryptionKey
+// encrypts it so that the tokens in it can't be read. authKey should be 32 or 64 bytes, and encryptionKey must be
+// 16, 24, or 32 bytes. Without an encryption key, the cookie is only signed, and anyone with the cookie can read
+// the access token by base64-decoding it.
+func NewSessionStore(authKey, encryptionKey []byte, secureCookies bool) goauth.SessionManager {
+	store := sessions.NewCookieStore(authKey, encryptionKey)
 	store.Options.Secure = secureCookies
 	store.Options.HttpOnly = true
 	store.Options.SameSite = http.SameSiteLaxMode
-	store.Options.MaxAge = 3600 // 1 hour
+	// MaxAge sets both the cookie's Max-Age and how long the server accepts the cookie. Setting only
+	// store.Options.MaxAge would leave the server accepting a copied cookie for gorilla's default of 30 days.
+	store.MaxAge(3600) // 1 hour
 	return &GorillaSessionManager{
 		store: store,
 	}
@@ -296,6 +303,8 @@ func (m *GorillaSessionManager) ClearSession(w http.ResponseWriter, r *http.Requ
 package main
 
 import (
+    "os"
+
     goauth "github.com/wristband-dev/go-auth"
 )
 
@@ -311,8 +320,14 @@ func main() {
     }
 
     // ADD: Create session manager
-    // NOTE: You'll need to provide a secure, random 32-character secret as the secret value.
-    sessionManager := NewSessionStore("<your-generated-secret>", true)
+    // NOTE: Load two secure, random 32-character keys from your configuration (e.g. environment variables or a secrets
+    // manager). Don't generate them at startup: every restart would log out all users, and instances behind a load
+    // balancer couldn't read each other's sessions.
+    sessionManager := NewSessionStore(
+        []byte(os.Getenv("SESSION_AUTH_KEY")),
+        []byte(os.Getenv("SESSION_ENCRYPTION_KEY")),
+        true,
+    )
 
     // ADD: Create the Wristband app with the session manager
     app := wristbandAuth.NewApp(sessionManager)
@@ -323,7 +338,7 @@ func main() {
 
 ### 3) Set Up Auth Middleware
 
-Create an auth middleware using the `goauth.Middlewares` type in your project (e.g. `main.go` file). Apply `app.RequireAuthentication` to any handler that should require a valid authenticated session. This middleware retrieves the session from your configured `SessionManager`, verifies that the access token is still valid (refreshing it when necessary), and stores the session in the request context for downstream handlers. If no valid session exists, the request will receive a 401 Unauthorized response or be redirected to the login URL if token refresh fails.
+Create an auth middleware using the `goauth.Middlewares` type in your project (e.g. `main.go` file). Apply `app.RequireAuthentication` to any handler that should require a valid authenticated session. This middleware retrieves the session from your configured `SessionManager`, verifies that the access token is still valid (refreshing it when necessary), and stores the session in the request context for downstream handlers. If no session exists, or the access token has expired and can't be refreshed, the request receives a `401 Unauthorized` response, and the session is left in place. Your frontend should then send the user to your Login Endpoint. When the session has no refresh token (the `offline_access` scope wasn't requested), the access token isn't refreshed.
 
 ```go
 // main.go
@@ -331,6 +346,8 @@ Create an auth middleware using the `goauth.Middlewares` type in your project (e
 package main
 
 import (
+    "os"
+
     goauth "github.com/wristband-dev/go-auth"
 )
 
@@ -344,7 +361,11 @@ func main() {
     if err != nil {
         // Handle error
     }
-    sessionManager := NewSessionStore("<your-generated-secret>", true)
+    sessionManager := NewSessionStore(
+        []byte(os.Getenv("SESSION_AUTH_KEY")),
+        []byte(os.Getenv("SESSION_ENCRYPTION_KEY")),
+        true,
+    )
     app := wristbandAuth.NewApp(sessionManager)
 
     // ADD: Create middleware chain for protected endpoints
@@ -353,6 +374,20 @@ func main() {
     }
 }
 ```
+
+#### CSRF Protection (Optional)
+
+To protect your session-authenticated endpoints from Cross-Site Request Forgery (CSRF), pass `goauth.WithCSRFProtection()` when creating your app. The SDK then uses the synchronizer token pattern:
+
+- The Callback Endpoint generates a CSRF token, stores it in the session, and sets it in a `CSRF-TOKEN` cookie that your frontend can read.
+- `app.RequireAuthentication` responds with `403 Forbidden` unless the request's `X-CSRF-TOKEN` header matches the token in the session.
+- The Logout Endpoint clears the `CSRF-TOKEN` cookie.
+
+```go
+app := wristbandAuth.NewApp(sessionManager, goauth.WithCSRFProtection())
+```
+
+Your frontend must read the `CSRF-TOKEN` cookie and send its value in the `X-CSRF-TOKEN` header with every request to a protected endpoint. You can change the names, the cookie's lifetime (1 hour by default, so match it to your session's lifetime), and the cookie's domain with `goauth.WithCSRFCookieName()`, `goauth.WithCSRFHeaderName()`, `goauth.WithCSRFCookieMaxAge()`, and `goauth.WithCSRFCookieDomain()`.
 
 <br>
 
@@ -403,6 +438,21 @@ http.Handle("/api/auth/callback",
 )
 ```
 
+The session only stores IDs and tokens, so that a cookie-based session stays small. To keep other user info in the session, such as the email, use `goauth.WithSessionCustomData()` to copy it into `Session.CustomData`:
+
+```go
+http.Handle("/api/auth/callback",
+  app.CallbackHandler(
+    goauth.WithCallbackRedirectURL("http://localhost:5173/home"),
+    goauth.WithSessionCustomData(func(ctx goauth.CallbackContext) map[string]any {
+      return map[string]any{"email": ctx.UserInfo.Email}
+    }),
+  ),
+)
+```
+
+When the login has to restart (for example, the Login State Cookie expired, or the callback URL was reloaded), the Callback Endpoint redirects to your Login Endpoint. Only the Login State Cookie for this login is cleared, so logins started in other browser tabs can still finish.
+
 <br>
 
 #### Logout Endpoint
@@ -438,6 +488,19 @@ http.Handle(
 )
 ```
 
+The `metadata` is `null` unless you set it with `goauth.WithSessionMetadataExtractor()`:
+
+```go
+http.Handle(
+    "/api/auth/session",
+    authMiddlewares.Apply(app.SessionHandler(
+        goauth.WithSessionMetadataExtractor(func(session goauth.Session) any {
+            return map[string]any{"email": session.CustomData["email"]}
+        }),
+    )),
+)
+```
+
 The Session Endpoint returns a `SessionEndpointResponse` to your frontend:
 
 ```json
@@ -445,7 +508,7 @@ The Session Endpoint returns a `SessionEndpointResponse` to your frontend:
   "tenantId": "tenant_abc123",
   "userId": "user_xyz789",
   "metadata": {
-    "foo": "bar",
+    "email": "user@example.com",
     // Any other optional data you provide...
   }
 }
@@ -463,6 +526,8 @@ After implementing the core auth endpoints, make sure to include them in your Go
 package main
 
 import (
+    "os"
+
     goauth "github.com/wristband-dev/go-auth"
 )
 
@@ -476,7 +541,11 @@ func main() {
     if err != nil {
         // Handle error
     }
-    sessionManager := NewSessionStore("<your-generated-secret>", true)
+    sessionManager := NewSessionStore(
+        []byte(os.Getenv("SESSION_AUTH_KEY")),
+        []byte(os.Getenv("SESSION_ENCRYPTION_KEY")),
+        true,
+    )
     app := wristbandAuth.NewApp(sessionManager)
     authMiddlewares := goauth.Middlewares{
         app.RequireAuthentication
@@ -636,13 +705,13 @@ The `AuthConfig` struct provides comprehensive configuration options for the SDK
 | ClientSecret                     | string   | Yes      | -                                       | The client secret for the application.                                                                                                                                                                                         |
 | WristbandApplicationVanityDomain | string   | Yes      | -                                       | The vanity domain of the Wristband application.                                                                                                                                                                                |
 | AutoConfigureEnabled             | bool     | No       | `true`                                  | Tells the SDK to automatically set some configuration values by calling to Wristband's SDK Auto-Configuration Endpoint. Any manually provided configurations will take precedence over the configs returned from the endpoint. |
-| LoginStateSecret                 | string   | No       | ClientSecret                            | A secret (32 or more characters in length) used for encryption and decryption of login state cookies. For enhanced security, it is recommended to provide a value that is unique from the client secret.                       |
-| LoginURL                         | string   | No       | Auto-configured                         | The URL for initiating the login request. Required when auto-configure is disabled.                                                                                                                                            |
-| RedirectURI                      | string   | No       | Auto-configured                         | The redirect URI for callback after authentication. Required when auto-configure is disabled.                                                                                                                                  |
-| CustomApplicationLoginPageURL    | string   | No       | Auto-configured                         | The custom application login (tenant discovery) page URL if you are self-hosting the application login/tenant discovery UI.                                                                                                    |
+| LoginStateSecret                 | string   | No       | ClientSecret                            | A secret (32 or more characters in length) used for encryption and decryption of login state cookies. Every instance of your application must use the same value, so that a login can start on one instance and finish on another. For enhanced security, it is recommended to provide a value that is unique from the client secret.                       |
+| LoginURL                         | string   | No       | Auto-configured                         | The URL for initiating the login request. Required when auto-configure is disabled. If using tenant subdomains, it must contain the `{tenant_name}` placeholder exactly once, as the leftmost part of the hostname (e.g. `https://{tenant_name}.yourapp.io/auth/login`). The SDK derives your root domain for parsing tenant subdomains by removing the `{tenant_name}` subdomain.                                                                                                                                            |
+| RedirectURI                      | string   | No       | Auto-configured                         | The redirect URI for callback after authentication. Required when auto-configure is disabled. Must contain the `{tenant_name}` placeholder if `LoginURL` contains it, and must not contain it otherwise.                                                                                                                                  |
+| CustomApplicationLoginPageURL    | string   | No       | Auto-configured                         | The custom application login (tenant discovery) page URL if you are self-hosting the application login/tenant discovery UI. Only used when `ApplicationAuthorizationRequestsEnabled` is `false`.                                                                                                    |
 | DangerouslyDisableSecureCookies  | bool     | No       | `false`                                 | If set to true, the "Secure" attribute will not be included in any cookie settings. This should only be done when testing in local development.                                                                                |
 | IsApplicationCustomDomainActive  | *bool    | No       | Auto-configured                         | Indicates whether an application-level custom domain is active in your Wristband application.                                                                                                                                  |
-| ParseTenantFromRootDomain        | string   | No       | Auto-configured                         | The root domain for your application from which to parse out the tenant domain name. Indicates whether tenant subdomains are used for authentication.                                                                          |
+| ApplicationAuthorizationRequestsEnabled | *bool | No | `true` (auto-configured) | Whether application-level authorization requests are enabled. When `true` and the login request has no resolvable tenant, `HandleLogin()` returns the Wristband Authorize Endpoint URL on your application's vanity domain, and Wristband handles tenant discovery within that same authorization flow. When `false`, it returns the Application-Level Login (Tenant Discovery) Page URL. Set it with `WithApplicationAuthorizationRequestsEnabled(bool)` or in the `SdkConfiguration`. |
 | Scopes                           | []string | No       | `["openid", "offline_access", "email"]` | The scopes required for authentication.                                                                                                                                                                                        |
 | TokenExpirationBuffer            | int      | No       | `60`                                    | The buffer time (in seconds) to subtract from the access token's expiration time. This causes the token to be treated as expired before its actual expiration, helping to avoid token expiration during API calls.             |
 
@@ -749,12 +818,15 @@ Use the `NewLoginOptions` function to initialize the configuration to be provide
 Wristband supports multiple tenant domain configurations, including tenant subdomains and tenant custom domains. When the Go SDK constructs the Wristband Authorize URL during `Login()`, it resolves the tenant domain using the following precedence order:
 
 1. `tenant_custom_domain` query parameter: If provided, this takes top priority.
-2. Tenant subdomain in the request host: Used when `AuthConfig.ParseTenantFromRootDomain` is configured and the incoming request host contains a tenant subdomain.
+2. Tenant subdomain in the request host: Used when your `LoginURL` contains the `{tenant_name}` placeholder and the incoming request host contains a tenant subdomain.
 3. `tenant_name` query parameter: Evaluated when tenant subdomains are not being used.
 4. `WithDefaultTenantCustomDomain(domain string)` login option: Used if none of the above are present.
 5. `WithDefaultTenantName(name string)` login option: Used as the final fallback.
 
-If none of these are specified, `Login()` returns the Application-Level Login (Tenant Discovery) URL (or your configured `CustomApplicationLoginPageURL`), which your login handler should redirect the user to.
+If none of these are specified, what happens next depends on `ApplicationAuthorizationRequestsEnabled`:
+
+- **Enabled (default):** `Login()` returns the Wristband Authorize Endpoint URL on your application's vanity domain, and Wristband handles tenant discovery within that same authorization flow. The return URL is preserved in the Login State Cookie. When your `LoginURL` contains the `{tenant_name}` placeholder, the Login State Cookie is set on your root domain (e.g. `.yourapp.io`) so that your Callback Endpoint on the tenant's subdomain can read it. If you use your own `HTTPContext` implementation, implement `goauth.DomainCookieWriter` to support this.
+- **Disabled:** `Login()` returns the Application-Level Login (Tenant Discovery) URL (or your configured `CustomApplicationLoginPageURL`), with the return URL in the `state` query parameter.
 
 > [!NOTE]
 > The `tenant_custom_domain` query parameter (#1) is validated against the Wristband tenant custom domain
@@ -790,7 +862,7 @@ if err != nil {
 
 #### Tenant Subdomains
 
-If your application wishes to utilize tenant subdomains, then you do not need to pass a query param when redirecting to your Login Endpoint. The SDK will parse the tenant subdomain from the request host when `AuthConfig.ParseTenantFromRootDomain` is configured. When using tenant subdomains, your configured `login_url` and `redirect_uri` must contain the `{tenant_name}` placeholder.
+If your application wishes to utilize tenant subdomains, then you do not need to pass a query param when redirecting to your Login Endpoint. The SDK will parse the tenant subdomain from the request host when your `login_url` contains the `{tenant_name}` placeholder, and derives your root domain from it by removing the `{tenant_name}` subdomain (e.g. `https://{tenant_name}.yourapp.io/auth/login` gives a root domain of `yourapp.io`). When using tenant subdomains, your configured `login_url` and `redirect_uri` must both contain the `{tenant_name}` placeholder.
 
 ```sh
 GET https://customer01.yourapp.io/auth/login
@@ -803,7 +875,6 @@ authConfig := goauth.NewAuthConfig(
     "ic6saso5hzdvbnof3bwgccejxy",
     "30e9977124b13037d035be10d727806f",
     "yourapp-yourcompany.us.wristband.dev",
-    goauth.WithParseTenantFromRootDomain("yourapp.io"),
     goauth.WithAutoConfigureDisabled(
         "https://{tenant_name}.yourapp.io/auth/login",
         "https://{tenant_name}.yourapp.io/auth/callback",
@@ -916,7 +987,14 @@ http.HandleFunc("/auth/login", app.LoginHandler(
 GET https://customer01.yourapp.io/auth/login?return_url=https://customer01.yourapp.io/settings/profile
 ```
 
-The return URL is stored in the Login State Cookie and available in your Callback Endpoint via `CallbackContext.LoginState.ReturnURL`. You can choose to send users to that return URL after login completes. `WithReturnURL` takes precedence over the query parameter if both are provided.
+The return URL is stored in the Login State Cookie, at any length, and available in your Callback Endpoint via `CallbackContext.LoginState.ReturnURL`. When the user is sent to the Application-Level Login (Tenant Discovery) Page, the return URL is passed in its `state` query parameter instead, and is left out if it is longer than 512 characters. You can choose to send users to that return URL after login completes. `WithReturnURL` takes precedence over the query parameter if both are provided.
+
+To prevent open redirects, `HandleCallback()` validates the return URL before returning it. A return URL that fails validation is set to an empty string, so make sure your Callback Endpoint has a default redirect location:
+
+- Relative paths (e.g. `/settings`) resolve against the current request's host.
+- The scheme must match the request's scheme, which blocks downgrades like `https` to `http`. The standard library `HTTPContext` uses the `X-Forwarded-Proto` header when present, and otherwise whether the request was received over TLS. If you use your own `HTTPContext` implementation, implement `goauth.RequestScheme`, or `https` is assumed.
+- The hostname must be either your application's root domain (when `login_url` contains the `{tenant_name}` placeholder) or the request's host.
+- When application-level authorization requests are enabled and `login_url` contains the `{tenant_name}` placeholder, a return URL on the bare root domain is rewritten to the tenant's subdomain (e.g. `yourapp.io` to `acme.yourapp.io`).
 
 <br>
 
@@ -937,7 +1015,16 @@ Handles the OAuth callback from Wristband, exchanges the authorization code for 
 | *CallbackContext | Contains tokens, user info, and redirect URL.       |
 | error           | Any error that occurred during callback processing. |
 
-When an error is returned, use `goauth.IsRedirectError` in case the request should be redirected. If so, log the error and redirect. 
+When an error is returned, use `goauth.IsRedirectError` in case the login has to restart. If so, redirect to the error's `URL`, which is the tenant's Login Endpoint. Its `Reason` says why:
+
+| Reason                                   | Value                 | Description                                                                                    |
+|------------------------------------------|-----------------------|------------------------------------------------------------------------------------------------|
+| `goauth.RedirectReasonMissingLoginState` | `missing_login_state` | The request has no Login State Cookie for this callback, e.g. because it expired in the browser. |
+| `goauth.RedirectReasonInvalidLoginState` | `invalid_login_state` | The Login State Cookie couldn't be decrypted, or is older than 1 hour.                         |
+| `goauth.RedirectReasonLoginRequired`     | `login_required`      | Wristband returned a `login_required` error.                                                   |
+| `goauth.RedirectReasonInvalidGrant`      | `invalid_grant`       | The authorization code was invalid or expired, e.g. the callback URL was reloaded.             |
+
+`HandleCallback()` clears the Login State Cookie for this callback, whether or not it succeeds.
 
 **CallbackContext Fields**
 
@@ -953,26 +1040,27 @@ When an error is returned, use `goauth.IsRedirectError` in case the request shou
 
 ```go
 http.HandleFunc("/callback", func(w http.ResponseWriter, r *http.Request) {
-    result, err := wristbandAuth.Callback(w, r)
+    result, err := wristbandAuth.HandleCallback(wristbandAuth.NewStandardHttpContext(w, r))
     if err != nil {
-		// Check for redirection.
+        // Check for redirection.
         if redirectError, ok := goauth.IsRedirectError(err); ok {
-            http.Redirect(res, req, redirectError.URL, http.StatusSeeOther)
+            http.Redirect(w, r, redirectError.URL, http.StatusSeeOther)
+            return
         }
         http.Error(w, "Callback failed", http.StatusInternalServerError)
         return
     }
 
     // Store session and redirect
-    session := &goauth.Session{
-        AccessToken:  result.AccessToken,
-        RefreshToken: result.RefreshToken,
-        ExpiresAt:    result.ExpiresAt,
-        UserId:       result.UserInfo.Sub,
-        TenantId:     result.TenantId,
+    if err := sessionManager.StoreSession(w, r, result.Session()); err != nil {
+        http.Error(w, "Failed to store session", http.StatusInternalServerError)
+        return
     }
-    sessionManager.StoreSession(r.Context(), w, r, session)
-    http.Redirect(w, r, result.RedirectURL, http.StatusFound)
+    redirectURL := "/"
+    if result.LoginState.ReturnURL != "" {
+        redirectURL = result.LoginState.ReturnURL
+    }
+    http.Redirect(w, r, redirectURL, http.StatusFound)
 })
 ```
 
@@ -1014,10 +1102,13 @@ When the Go SDK constructs the Wristband Logout URL during `LogoutURL()`, it res
 1. `WithTenantCustomDomain(domain string)` logout option: If provided, this takes top priority.
 2. `WithTenantName(name string)` logout option: This takes the next priority if a tenant custom domain is not present.
 3. `tenant_custom_domain` query parameter: Evaluated if present and no logout option was provided for either the tenant custom domain or the tenant name.
-4. Tenant subdomain in the request host: Used if none of the above are present and `AuthConfig.ParseTenantFromRootDomain` is configured.
+4. Tenant subdomain in the request host: Used if none of the above are present and your `LoginURL` contains the `{tenant_name}` placeholder.
 5. `tenant_name` query parameter: Used as the final fallback.
 
-If none of these are specified, `LogoutURL()` returns your configured redirect URL, or otherwise the Application-Level Login (Tenant Discovery) URL.
+If none of these are specified, `LogoutURL()` returns your configured redirect URL. Otherwise, what happens next depends on `ApplicationAuthorizationRequestsEnabled`:
+
+- **Enabled (default):** `LogoutURL()` returns your application's own Login Endpoint to start a new app-level authorization flow. That is your `LoginURL` with the `{tenant_name}` subdomain removed if it contains the placeholder, or your `LoginURL` as is otherwise.
+- **Disabled:** `LogoutURL()` returns the Application-Level Login (Tenant Discovery) URL (or your configured `CustomApplicationLoginPageURL`).
 
 > [!NOTE]
 > The `tenant_custom_domain` query parameter (#3) is validated against the Wristband tenant custom domain
@@ -1028,7 +1119,7 @@ If none of these are specified, `LogoutURL()` returns your configured redirect U
 
 ```go
 http.HandleFunc("/logout", func(w http.ResponseWriter, r *http.Request) {
-    session, _ := sessionManager.GetSession(r.Context(), r)
+    session, _ := sessionManager.GetSession(r)
     if session == nil {
         http.Redirect(w, r, "/", http.StatusFound)
         return
@@ -1046,7 +1137,7 @@ http.HandleFunc("/logout", func(w http.ResponseWriter, r *http.Request) {
         _ = wristbandAuth.RevokeToken(session.RefreshToken, goauth.RefreshTokenType)
 	}
 
-    sessionManager.ClearSession(r.Context(), w, r)
+    sessionManager.ClearSession(w, r)
     http.Redirect(w, r, logoutURL, http.StatusFound)
 })
 ```
@@ -1074,60 +1165,62 @@ Revokes the refresh token.
 
 ### RefreshTokenIfExpired()
 
-Checks if the access token is expired (or about to expire based on `TokenExpirationBuffer`) and refreshes it if necessary.
+Refreshes the access token if it has expired, i.e. when the current time has reached `expiresAt`. `app.RequireAuthentication` calls it for you, so you only need it when you write your own middleware.
 
 **Parameters**
 
 | Parameter    | Type   | Required | Description                                                |
 |--------------|--------|----------|------------------------------------------------------------|
 | refreshToken | string | Yes      | The refresh token to use for obtaining a new access token. |
-| expiresAt    | int64  | Yes      | Absolute expiration time of the current access token in milliseconds since the Unix epoch. |
-
+| expiresAt    | int64  | Yes      | When the current access token expires, in milliseconds since the Unix epoch, as stored in `Session.ExpiresAt`. It already accounts for the `TokenExpirationBuffer`. |
 
 **Returns**
 
-| Type           | Description                                          |
-|----------------|------------------------------------------------------|
-| *TokenResponse | Contains new tokens if refreshed, nil if not needed. |
-| error          | Any error that occurred during token refresh.        |
+| Type       | Description                                                   |
+|------------|---------------------------------------------------------------|
+| *TokenData | The new tokens if the access token was refreshed, or `nil` if it is still valid. |
+| error      | A `WristbandError` with the `invalid_refresh_token` code when the refresh token is invalid or expired, or the `unexpected_error` code for any other failure. Transient failures are retried first. |
 
-**TokenResponse Fields**
+**TokenData Fields**
 
-| Field        | Type   | Description                                       |
-|--------------|--------|---------------------------------------------------|
-| AccessToken  | string | The new access token.                             |
-| TokenType    | string | The token type (e.g., "Bearer").                  |
-| RefreshToken | string | The new refresh token (if rotated).               |
-| IDToken      | string | The ID token containing user identity claims.     |
-| ExpiresIn    | int    | Token lifetime in seconds.                        |
-
+| Field        | Type   | Description                                                                 |
+|--------------|--------|-----------------------------------------------------------------------------|
+| AccessToken  | string | The new access token.                                                       |
+| IDToken      | string | The new ID token.                                                           |
+| RefreshToken | string | The new refresh token, or empty if the refresh token wasn't rotated.         |
+| ExpiresAt    | int64  | When the new access token expires, in milliseconds since the Unix epoch, with the `TokenExpirationBuffer` subtracted. |
+| ExpiresIn    | int    | The new access token's lifetime in seconds, with the `TokenExpirationBuffer` subtracted. |
 
 **Example**
 
 ```go
 func refreshMiddleware(next http.Handler) http.Handler {
     return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-        session, _ := sessionManager.GetSession(r.Context(), r)
-        if session == nil {
+        session, err := sessionManager.GetSession(r)
+        if err != nil {
             http.Error(w, "Unauthorized", http.StatusUnauthorized)
             return
         }
 
-        tokenResponse, err := wristbandAuth.RefreshTokenIfExpired(
-            session.RefreshToken,
-            session.ExpiresAt,
-        )
-        if err != nil {
-            http.Error(w, "Token refresh failed", http.StatusUnauthorized)
-            return
-        }
+        if session.RefreshToken != "" {
+            tokenData, err := wristbandAuth.RefreshTokenIfExpired(session.RefreshToken, session.ExpiresAt)
+            if err != nil {
+                http.Error(w, "Unauthorized", http.StatusUnauthorized)
+                return
+            }
 
-        // Update session if tokens were refreshed
-        if tokenResponse != nil {
-            session.AccessToken = tokenResponse.AccessToken
-            session.RefreshToken = tokenResponse.RefreshToken
-            session.ExpiresAt = tokenResponse.ExpiresAt
-            sessionManager.StoreSession(r.Context(), w, r, session)
+            // Update the session if the tokens were refreshed
+            if tokenData != nil {
+                session.AccessToken = tokenData.AccessToken
+                session.ExpiresAt = tokenData.ExpiresAt
+                if tokenData.RefreshToken != "" {
+                    session.RefreshToken = tokenData.RefreshToken
+                }
+                if err := sessionManager.StoreSession(w, r, session); err != nil {
+                    http.Error(w, "Failed to update session", http.StatusInternalServerError)
+                    return
+                }
+            }
         }
 
         next.ServeHTTP(w, r)

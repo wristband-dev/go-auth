@@ -3,8 +3,6 @@ package goauth
 import (
 	"context"
 	"net/http"
-	"net/url"
-	"time"
 )
 
 type wristbandAuthContextKey struct{}
@@ -36,67 +34,50 @@ func (m Middlewares) Apply(next http.Handler) http.Handler {
 
 // RequireAuthentication middleware that checks if the user is authenticated and sets the session in the context
 // and refreshes the access token if it's expired.
+//
+// It responds with 401 Unauthorized when there is no session, or when the access token has expired and can't be
+// refreshed. With CSRF protection enabled (see WithCSRFProtection), it responds with 403 Forbidden when the request's
+// CSRF header doesn't match the session's CSRF token. The session is left in place in that case, so the client can decide to send the user to login. When
+// the session has no refresh token (the offline_access scope wasn't requested), the access token isn't refreshed.
 func (app WristbandApp) RequireAuthentication(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(res http.ResponseWriter, req *http.Request) {
 		// Get session from session manager
 		session, err := app.SessionManager.GetSession(req)
 		if err != nil {
-			// No session, continue to next handler
 			res.WriteHeader(http.StatusUnauthorized)
 			return
 		}
+		if !app.validCSRFRequest(req, session) {
+			res.WriteHeader(http.StatusForbidden)
+			return
+		}
 
-		// Check if access token is expired or about to expire
-		bufferDuration := time.Duration(app.configResolver.GetTokenExpirationBuffer()) * time.Second
-		if time.Now().Add(bufferDuration).UnixMilli() < session.ExpiresAt {
-			req = req.WithContext(WithSessionContext(req.Context(), session))
-
-			// Re-store the session on every authenticated request so that its cookie is
-			// re-issued with a fresh expiration (rolling session expiration). Without this,
-			// the session cookie's timestamp never moves forward while the user is active
-			// and the session expires mid-use.
-			if err := app.SessionManager.StoreSession(res, req, session); err != nil {
-				http.Error(res, "Failed to update session", http.StatusInternalServerError)
+		// Refresh the access token if it has expired. Session.ExpiresAt already has the token expiration buffer
+		// subtracted, so it's compared to the current time as is.
+		if session.RefreshToken != "" {
+			tokenData, err := app.RefreshTokenIfExpired(session.RefreshToken, session.ExpiresAt)
+			if err != nil {
+				res.WriteHeader(http.StatusUnauthorized)
 				return
 			}
-
-			// Token is still valid, continue to next handler
-			next.ServeHTTP(res, req)
-			return
-		}
-
-		// Refresh token
-		tokenResponse, err := app.RefreshAccessToken(session.RefreshToken)
-		if err != nil {
-			// Failed to refresh token, clear session and redirect to login
-			_ = app.SessionManager.ClearSession(res, req)
-			http.Redirect(res, req, app.configResolver.MustLoginURL()+"?return_url="+url.QueryEscape(req.URL.String()), http.StatusFound)
-			return
-		}
-
-		// Calculate token expiration buffer
-		bufferSec := app.configResolver.GetTokenExpirationBuffer()
-		tokenResponse.ExpiresIn -= bufferSec
-		if tokenResponse.ExpiresIn < 0 {
-			tokenResponse.ExpiresIn = 0
-		}
-		expiresIn := time.Second * time.Duration(tokenResponse.ExpiresIn)
-
-		// Update session with new tokens
-		session.AccessToken = tokenResponse.AccessToken
-		session.ExpiresAt = time.Now().Add(expiresIn).UnixMilli()
-		if tokenResponse.RefreshToken != "" {
-			session.RefreshToken = tokenResponse.RefreshToken
+			if tokenData != nil {
+				session.AccessToken = tokenData.AccessToken
+				session.ExpiresAt = tokenData.ExpiresAt
+				if tokenData.RefreshToken != "" {
+					session.RefreshToken = tokenData.RefreshToken
+				}
+			}
 		}
 		req = req.WithContext(WithSessionContext(req.Context(), session))
 
-		// Store updated session
+		// Store the session on every authenticated request, both to save refreshed tokens and so that its cookie
+		// is re-issued with a fresh expiration (rolling session expiration).
 		if err := app.SessionManager.StoreSession(res, req, session); err != nil {
 			http.Error(res, "Failed to update session", http.StatusInternalServerError)
 			return
 		}
+		app.writeCSRFCookie(res, session)
 
-		// Continue to next handler
 		next.ServeHTTP(res, req)
 	})
 }

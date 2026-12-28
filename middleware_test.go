@@ -13,7 +13,7 @@ import (
 func TestWithSessionContext_And_SessionFromContext(t *testing.T) {
 	session := &Session{
 		AccessToken: "tok-123",
-		UserInfo:    UserInfoResponse{Sub: "user-1"},
+		UserId:      "user-1",
 	}
 
 	ctx := WithSessionContext(context.Background(), session)
@@ -25,8 +25,8 @@ func TestWithSessionContext_And_SessionFromContext(t *testing.T) {
 	if got.AccessToken != "tok-123" {
 		t.Errorf("Expected AccessToken %q, got %q", "tok-123", got.AccessToken)
 	}
-	if got.UserInfo.Sub != "user-1" {
-		t.Errorf("Expected Sub %q, got %q", "user-1", got.UserInfo.Sub)
+	if got.UserId != "user-1" {
+		t.Errorf("Expected UserId %q, got %q", "user-1", got.UserId)
 	}
 }
 
@@ -264,17 +264,16 @@ func TestRefreshTokenIfExpired_TokenExpired_RefreshFails(t *testing.T) {
 	if nextCalled {
 		t.Error("Next handler should not be called when refresh fails")
 	}
-	if res.Code != http.StatusFound {
-		t.Errorf("Expected redirect status %d, got %d", http.StatusFound, res.Code)
+	if res.Code != http.StatusUnauthorized {
+		t.Errorf("Expected status %d, got %d", http.StatusUnauthorized, res.Code)
 	}
-	location := res.Header().Get("Location")
-	if location == "" {
-		t.Error("Expected redirect Location header")
+	if location := res.Header().Get("Location"); location != "" {
+		t.Errorf("Expected no redirect, got Location %q", location)
 	}
 
-	// Session should be cleared
-	if _, exists := sessionManager.sessions["test-session"]; exists {
-		t.Error("Session should have been cleared after failed refresh")
+	// The session is left in place for the client to decide what to do.
+	if _, exists := sessionManager.sessions["test-session"]; !exists {
+		t.Error("Session should be kept after a failed refresh")
 	}
 }
 

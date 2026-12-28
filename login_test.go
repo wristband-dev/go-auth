@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 )
 
 // --- resolveReturnURL ---
@@ -33,25 +34,25 @@ func TestResolveReturnURL_FromOptions(t *testing.T) {
 	}
 }
 
-func TestResolveReturnURL_QueryOverridesOptions(t *testing.T) {
+func TestResolveReturnURL_OptionsOverrideQuery(t *testing.T) {
 	ctx := newMockHTTPContext()
 	ctx.queryValues.Set("return_url", "https://example.com/from-query")
 	opts := NewLoginOptions(WithReturnURL("https://example.com/from-options"))
 
 	got := opts.resolveReturnURL(ctx)
-	if got != "https://example.com/from-query" {
-		t.Errorf("Expected query URL to take precedence, got %q", got)
+	if got != "https://example.com/from-options" {
+		t.Errorf("Expected options URL to take precedence, got %q", got)
 	}
 }
 
-func TestResolveReturnURL_TooLong(t *testing.T) {
+func TestResolveReturnURL_NoLengthLimit(t *testing.T) {
 	ctx := newMockHTTPContext()
-	longURL := "https://example.com/" + strings.Repeat("a", ReturnURLMaxLength)
+	longURL := "https://example.com/" + strings.Repeat("a", 2000)
 	ctx.queryValues.Set("return_url", longURL)
 
 	got := (*LoginOptions)(nil).resolveReturnURL(ctx)
-	if got != "" {
-		t.Errorf("Expected empty string for URL exceeding max length, got %q", got)
+	if got != longURL {
+		t.Errorf("Expected the return URL to be kept at any length, got %d characters", len(got))
 	}
 }
 
@@ -266,8 +267,9 @@ func TestHandleLogin_TenantNameNotFound_VanityDomain(t *testing.T) {
 		AutoConfigureEnabled:             false,
 		Scopes:                           []string{"openid"},
 		SdkConfiguration: &SdkConfiguration{
-			LoginURL:    "https://app.wristband.dev/login",
-			RedirectURI: "https://app.example.com/callback",
+			ApplicationAuthorizationRequestsEnabled: boolPtr(false),
+			LoginURL:                                "https://app.wristband.dev/login",
+			RedirectURI:                             "https://app.example.com/callback",
 		},
 	}
 	auth, _ := authConfig.WristbandAuth()
@@ -299,9 +301,10 @@ func TestHandleLogin_TenantNameNotFound_CustomLoginPage(t *testing.T) {
 		AutoConfigureEnabled:             false,
 		Scopes:                           []string{"openid"},
 		SdkConfiguration: &SdkConfiguration{
-			LoginURL:                      "https://app.wristband.dev/login",
-			RedirectURI:                   "https://app.example.com/callback",
-			CustomApplicationLoginPageURL: "https://custom.example.com/login",
+			ApplicationAuthorizationRequestsEnabled: boolPtr(false),
+			LoginURL:                                "https://app.wristband.dev/login",
+			RedirectURI:                             "https://app.example.com/callback",
+			CustomApplicationLoginPageURL:           "https://custom.example.com/login",
 		},
 	}
 	auth, _ := authConfig.WristbandAuth()
@@ -634,6 +637,7 @@ func TestHandleCallback_MissingCode(t *testing.T) {
 
 	ctx := newMockHTTPContext()
 	ctx.queryValues.Set("tenant_name", "acme")
+	addMockLoginState(ctx, &auth, "my-state-key")
 	// No code
 
 	_, err := auth.HandleCallback(ctx)
@@ -661,16 +665,18 @@ func TestHandleCallback_RequestError(t *testing.T) {
 	auth, _ := authConfig.WristbandAuth()
 
 	ctx := newMockHTTPContext()
+	ctx.queryValues.Set("tenant_name", "acme")
 	ctx.queryValues.Set("error", "access_denied")
 	ctx.queryValues.Set("error_description", "user denied")
+	addMockLoginState(ctx, &auth, "my-state-key")
 
 	_, err := auth.HandleCallback(ctx)
 	if err == nil {
 		t.Fatal("Expected error for request error params")
 	}
-	var wristbandErr *WristbandError
-	if !errors.As(err, &wristbandErr) {
-		t.Errorf("Expected WristbandError, got %T", err)
+	var wristbandErr WristbandError
+	if !errors.As(err, &wristbandErr) || wristbandErr.Code != "access_denied" {
+		t.Errorf("Expected an access_denied WristbandError, got %T: %v", err, err)
 	}
 }
 
@@ -705,21 +711,23 @@ func TestHandleCallback_NoLoginState(t *testing.T) {
 
 func TestHandleCallback_TokenExchangeFailure(t *testing.T) {
 	// Token endpoint that returns 400
+	// A 4xx other than invalid_grant is an error, not a redirect back to login.
 	tokenServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)
-		w.Write([]byte(`{"error":"invalid_grant"}`))
+		w.Write([]byte(`{"error":"invalid_request"}`))
 	}))
 	defer tokenServer.Close()
 
+	createdAt := time.Now().UnixMilli()
 	loginState := LoginState{
 		ReturnURL:      "https://example.com/return",
 		Nonce:          "test-nonce",
 		CodeVerifier:   "test-verifier",
 		StateCookieKey: "my-state-key",
-		CreatedAt:      1700000000000,
+		CreatedAt:      createdAt,
 	}
 	stateJSON, _ := json.Marshal(loginState)
-	cookieName := loginStateCookieName("my-state-key", 1700000000000)
+	cookieName := loginStateCookieName("my-state-key", createdAt)
 
 	enc := newMockCookieEncryption()
 	enc.encryptedValues[cookieName] = string(stateJSON)
@@ -757,15 +765,16 @@ func TestHandleCallback_TokenExchangeFailure(t *testing.T) {
 }
 
 func TestHandleCallback_Success(t *testing.T) {
+	createdAt := time.Now().UnixMilli()
 	loginState := LoginState{
 		ReturnURL:      "https://example.com/return",
 		Nonce:          "test-nonce",
 		CodeVerifier:   "test-verifier",
 		StateCookieKey: "my-state-key",
-		CreatedAt:      1700000000000,
+		CreatedAt:      createdAt,
 	}
 	stateJSON, _ := json.Marshal(loginState)
-	cookieName := loginStateCookieName("my-state-key", 1700000000000)
+	cookieName := loginStateCookieName("my-state-key", createdAt)
 
 	// Mock token + userinfo endpoints
 	mux := http.NewServeMux()
@@ -857,4 +866,17 @@ func TestParseLoginStateCookieName_BadTimestamp(t *testing.T) {
 	if err == nil {
 		t.Fatal("Expected error for invalid timestamp")
 	}
+}
+
+// addMockLoginState sets the state query parameter and a matching login state cookie, decrypted by a mock
+// CookieEncryption that it sets on auth.
+func addMockLoginState(ctx *mockHTTPContext, auth *WristbandAuth, state string) {
+	createdAt := time.Now().UnixMilli()
+	stateJSON, _ := json.Marshal(LoginState{CodeVerifier: "test-verifier", StateCookieKey: state, CreatedAt: createdAt})
+	cookieName := loginStateCookieName(state, createdAt)
+	enc := newMockCookieEncryption()
+	enc.encryptedValues[cookieName] = string(stateJSON)
+	auth.cookieEncryption = enc
+	ctx.queryValues.Set("state", state)
+	ctx.cookieRequest.(*mockCookieRequest).cookies[cookieName] = "encrypted"
 }
